@@ -138,7 +138,7 @@
  *
  * https://dwm.suckless.org/patches/tag-previews/
  */
-#define BAR_TAGPREVIEW_PATCH 0
+#define BAR_TAGPREVIEW_PATCH 1
 
 /* Show status in bar */
 #define BAR_STATUS_PATCH 1
@@ -415,7 +415,7 @@
  * The statusallmons patch takes precedence over this patch.
  * https://dwm.suckless.org/patches/staticstatus/
  */
-#define BAR_STATICSTATUS_PATCH 0
+#define BAR_STATICSTATUS_PATCH 1
 
 /* This patch draws and updates the statusbar on all monitors.
  * https://dwm.suckless.org/patches/statusallmons/
