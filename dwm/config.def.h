@@ -1140,7 +1140,7 @@ static const Key keys[] = {
 	{ MODKEY,                       XK_m,          spawn,                  {.v = (const char*[]){ "dmode", NULL } } },
 	{ MODKEY,                       XK_a,          spawn,                  {.v = (const char*[]){ "questions", NULL } } },
 	{ MODKEY,                       XK_z,          spawn,                  {.v = (const char*[]){ "dsnip", NULL } } },
-	{ MODKEY|ShiftMask,             XK_c,          spawn,                  {.v = (const char*[]){ "dclip", NULL } } },
+	{ MODKEY|ShiftMask,             XK_c,          spawn,                  {.v = (const char*[]){ "clip", NULL } } },
 	{ MODKEY|ShiftMask,             XK_n,          spawn,                  SHCMD("st -e newsboat; pkill -RTMIN+6 dwmblocks") },
 	{ MODKEY|ShiftMask,             XK_m,          spawn,                  SHCMD("wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle; kill -44 $(pidof dwmblocks)") },
 	/* { MODKEY|ShiftMask,             XK_e,          spawn,                  {.v = (const char*[]){ "dmode", NULL } } }, // removed: moved to Mod+m */
@@ -1308,7 +1308,7 @@ static const Key keys[] = {
 	{ MODKEY|ControlMask,           XK_z,          showhideclient,         {0} },
 	{ MODKEY|ControlMask,           XK_s,          unhideall,              {0} },
 	#endif // BAR_WINTITLEACTIONS_PATCH
-	/* { MODKEY|ShiftMask,             XK_c,          killclient,             {0} }, // removed: Super+Shift+c now dclip, kill via Super+q */
+	/* { MODKEY|ShiftMask,             XK_c,          killclient,             {0} }, // removed: Super+Shift+c now clip, kill via Super+q */
 	#if KILLUNSEL_PATCH
 	{ MODKEY|ShiftMask,             XK_x,          killunsel,              {0} },
 	#endif // KILLUNSEL_PATCH
