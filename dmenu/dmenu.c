@@ -555,6 +555,11 @@ drawitem(struct item *item, int x, int y, int w)
 		, True
 		#endif // PANGO_PATCH
 		);
+	#if PNG_IMAGES_PATCH
+	/* A vertical list takes its next row's y from us, not drw_text()'s x. */
+	if (lines > 0)
+		r = y + bh;
+	#endif // PNG_IMAGES_PATCH
 	#if HIGHLIGHT_PATCH
 	#if EMOJI_HIGHLIGHT_PATCH
 	drawhighlights(item, output + iscomment, x + ((iscomment == 6) ? temppadding : 0), y, w);
