@@ -551,6 +551,8 @@ static const Rule rules[] = {
 	#if FLOATPOS_PATCH
 	RULE(.class = "faces", .isfloating = 1, .floatpos = "2123X 55Y 380W 80H", .monitor = 0)
 	RULE(.class = "stats", .isfloating = 1, .floatpos = "2123X 145Y 380W 300H", .monitor = 0)
+	/* thumbpick (wallpapermenu): centered float, 80% of the monitor */
+	RULE(.class = "thumbpick", .isfloating = 1, .floatpos = "50% 50% 80% 80%")
 	#endif // FLOATPOS_PATCH
 };
 
