@@ -1136,6 +1136,7 @@ static const Key keys[] = {
 	{ MODKEY,                       XK_e,          spawn,                  {.v = (const char*[]){ "tome", "-dmenu", "-data", NULL } } },
 	{ MODKEY,                       XK_c,          spawn,                  {.v = (const char*[]){ "tome", "-dmenu", "-create", NULL } } },
 	{ MODKEY,                       XK_p,          spawn,                  {.v = (const char*[]){ "passmenu", NULL } } },
+	{ MODKEY|ShiftMask,             XK_p,          spawn,                  {.v = (const char*[]){ "pin", NULL } } },
 	{ MODKEY,                       XK_y,          spawn,                  {.v = (const char*[]){ "dtime", NULL } } },
 	{ MODKEY,                       XK_m,          spawn,                  {.v = (const char*[]){ "dmode", NULL } } },
 	{ MODKEY,                       XK_a,          spawn,                  {.v = (const char*[]){ "questions", NULL } } },
