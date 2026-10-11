@@ -14,6 +14,8 @@ static const char titletrim[]   = "...";
 static const int  tabwidth      = 200;
 static const Bool foreground    = True;
 static       Bool urgentswitch  = False;
+/* hide the tab bar while only one tab is open; it appears on the 2nd tab */
+static const Bool hidesingle    = True;
 
 /*
  * Where to place a new tab when it is opened. When npisrelative is True,

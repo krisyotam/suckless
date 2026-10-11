@@ -98,6 +98,7 @@ static void destroynotify(const XEvent *e);
 static void die(const char *errstr, ...);
 static void drawbar(void);
 static void drawtext(const char *text, XftColor col[ColLast]);
+static int wantbh(void);
 static void *ecalloc(size_t n, size_t size);
 static void *erealloc(void *o, size_t size);
 static void expose(const XEvent *e);
@@ -152,7 +153,7 @@ static void (*handler[LASTEvent]) (const XEvent *) = {
 	[MapRequest] = maprequest,
 	[PropertyNotify] = propertynotify,
 };
-static int bh, obh, wx, wy, ww, wh;
+static int bh, barh, wx, wy, ww, wh;
 static unsigned int numlockmask;
 static Bool running = True, nextfocus, doinitspawn = True,
             fillagain = False, closelastclient = False,
@@ -257,14 +258,7 @@ configurenotify(const XEvent *e)
 		dc.drawable = XCreatePixmap(dpy, root, ww, wh,
 		              DefaultDepth(dpy, screen));
 
-		if (!obh && (wh <= bh)) {
-			obh = bh;
-			bh = 0;
-		} else if (!bh && (wh > obh)) {
-			bh = obh;
-			obh = 0;
-		}
-
+		bh = wantbh();
 		if (sel > -1)
 			resize(sel, ww, wh - bh);
 		XSync(dpy, False);
@@ -780,6 +774,7 @@ manage(Window w)
 		/* Adjust sel before focus does set it to lastsel. */
 		if (sel >= nextpos)
 			sel++;
+		bh = wantbh();   /* the 2nd tab brings the bar back */
 		focus(nextfocus ? nextpos :
 		      sel < 0 ? 0 :
 		      sel);
@@ -884,6 +879,18 @@ propertynotify(const XEvent *e)
 	           (c = getclient(ev->window)) > -1) {
 		updatetitle(c);
 	}
+}
+
+/* bar height we want now: hidden while <=1 tab (hidesingle) or window
+ * too short for the bar; otherwise the full font-derived height */
+int
+wantbh(void)
+{
+	if (hidesingle && nclients <= 1)
+		return 0;
+	if (wh > 0 && wh <= barh)
+		return 0;
+	return barh;
 }
 
 void
@@ -1003,7 +1010,8 @@ setup(void)
 	screen = DefaultScreen(dpy);
 	root = RootWindow(dpy, screen);
 	initfont(font);
-	bh = dc.h = dc.font.height + 2;
+	barh = dc.h = dc.font.height + 2;
+	bh = barh;
 
 	/* init atoms */
 	wmatom[WMDelete] = XInternAtom(dpy, "WM_DELETE_WINDOW", False);
@@ -1171,6 +1179,7 @@ unmanage(int c)
 		nclients--;
 	}
 
+	bh = wantbh();   /* dropping back to one tab hides the bar */
 	if (nclients <= 0) {
 		lastsel = sel = -1;
 
