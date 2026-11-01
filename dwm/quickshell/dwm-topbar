@@ -1,8 +1,0 @@
-#!/bin/sh
-# Use native X11 coordinates consistently across all four monitors.
-export QT_QPA_PLATFORM=xcb
-export QT_SCALE_FACTOR=1
-export QT_AUTO_SCREEN_SCALE_FACTOR=0
-unset QT_SCREEN_SCALE_FACTORS
-exec /usr/bin/quickshell --no-duplicate --daemonize \
-    --path /home/krisyotam/src/suckless/dwm/quickshell

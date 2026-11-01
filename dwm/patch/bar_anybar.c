@@ -4,12 +4,6 @@ managealtbar(Window win, XWindowAttributes *wa)
 	Monitor *m;
 	Bar *bar;
 	int i = 0;
-	for (m = mons; m; m = m->next)
-		for (bar = m->bar; bar; bar = bar->next)
-			if (bar->win == win) {
-				XMapWindow(dpy, win);
-				return;
-			}
 	if (!(m = recttomon(wa->x, wa->y, wa->width, wa->height)))
 		return;
 	for (bar = m->bar; bar && bar->win && bar->next; bar = bar->next); // find last bar
@@ -82,11 +76,6 @@ wmclasscontains(Window win, const char *class, const char *name)
 	XClassHint ch = { NULL, NULL };
 	int res = 1;
 
-	#if QUICKSHELL_PATCH
-	if (quickshellbar(win))
-		return 1;
-	#endif // QUICKSHELL_PATCH
-
 	if (XGetClassHint(dpy, win, &ch)) {
 		if (ch.res_name && strstr(ch.res_name, name) == NULL)
 			res = 0;
@@ -102,3 +91,4 @@ wmclasscontains(Window win, const char *class, const char *name)
 
 	return res;
 }
+

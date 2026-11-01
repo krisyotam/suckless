@@ -1478,11 +1478,6 @@ clientmessage(XEvent *e)
 	}
 	#endif // BAR_SYSTRAY_PATCH
 
-	#if QUICKSHELL_PATCH
-	if (quickshellcommand(cme))
-		return;
-	#endif // QUICKSHELL_PATCH
-
 	if (!c)
 		return;
 	if (cme->message_type == netatom[NetWMState]) {
@@ -1659,11 +1654,6 @@ configurerequest(XEvent *e)
 		m = wintomon(ev->window);
 		for (bar = m->bar; bar; bar = bar->next) {
 			if (bar->win == ev->window) {
-				if (ev->value_mask & CWHeight) {
-					bar->bh = MAX(1, ev->height);
-					updatebarpos(m);
-					arrange(m);
-				}
 				wc.y = bar->by;
 				wc.x = bar->bx;
 			}
@@ -1764,10 +1754,6 @@ createmon(void)
 			n = MAX(br->bar, n);
 	}
 
-	#if BAR_ANYBAR_PATCH
-	if (usealtbar)
-		n = -1;
-	#endif // BAR_ANYBAR_PATCH
 	m->bar = NULL;
 	for (i = 0; i <= n && i < max_bars; i++) {
 		bar = ecalloc(1, sizeof(Bar));
@@ -3447,9 +3433,6 @@ run(void)
 		XNextEvent(dpy, &ev);
 		if (handler[ev.type])
 			handler[ev.type](&ev); /* call handler */
-		#if QUICKSHELL_PATCH
-		quickshellstate();
-		#endif // QUICKSHELL_PATCH
 	}
 }
 #else
@@ -3472,9 +3455,6 @@ run(void)
 
 		if (handler[ev.type])
 			handler[ev.type](&ev); /* call handler */
-		#if QUICKSHELL_PATCH
-		quickshellstate();
-		#endif // QUICKSHELL_PATCH
 	}
 }
 #endif // IPC_PATCH | RESTARTSIG_PATCH
@@ -4101,9 +4081,6 @@ setup(void)
 	XISelectEvents(dpy, root, &mask, 1);
 	#endif // BANISH_PATCH
 
-	#if QUICKSHELL_PATCH
-	quickshellinit();
-	#endif // QUICKSHELL_PATCH
 	grabkeys();
 	focus(NULL);
 	#if IPC_PATCH
@@ -5538,3 +5515,4 @@ main(int argc, char *argv[])
 	#endif // RESTARTSIG_PATCH
 	return EXIT_SUCCESS;
 }
+
