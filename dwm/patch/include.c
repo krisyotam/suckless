@@ -419,3 +419,7 @@
 #include "layout_tile.c"
 #endif
 
+
+#if QUICKSHELL_PATCH
+#include "quickshell.c"
+#endif // QUICKSHELL_PATCH
