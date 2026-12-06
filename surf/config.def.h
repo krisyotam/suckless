@@ -7,7 +7,7 @@ static char *certdir        = "~/.config/surf/certificates/";
 static char *cachedir       = "~/.config/surf/cache/";
 static char *cookiefile     = "~/.config/surf/cookies.txt";
 static char *historyfile    = "~/.config/surf/history.txt";
-static char *searchurl      = "duckduckgo.com/?q=%s";
+static char *searchurl      = "https://duckduckgo.com/?q=%s";
 
 /* Webkit default features */
 /* Highest priority value will be used.
@@ -90,8 +90,14 @@ static WebKitFindOptions findopts = WEBKIT_FIND_OPTIONS_CASE_INSENSITIVE |
 /* DOWNLOAD(URI, referer) */
 #define DOWNLOAD(u, r) { \
         .v = (const char *[]){ "st", "-e", "/bin/sh", "-c",\
-             "curl -g -L -J -O -A \"$1\" -b \"$2\" -c \"$2\"" \
-             " -e \"$3\" \"$4\"; read", \
+             "if curl -q --version | grep -q ' OpenSSL/'; then " \
+             "curl -q --tlsv1.3 --tls-max 1.3 " \
+             "--curves X25519MLKEM768 --proto =https " \
+             "--proto-redir =https -g -L -J -O " \
+             "-A \"$1\" -b \"$2\" -c \"$2\" -e \"$3\" -- \"$4\"; " \
+             "else printf '%s\\n' " \
+             "'surf: downloads require OpenSSL curl with X25519MLKEM768' " \
+             ">&2; false; fi; status=$?; read; exit \"$status\"", \
              "surf-download", useragent, cookiefile, r, u, NULL \
         } \
 }

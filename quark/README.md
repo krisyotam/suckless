@@ -17,7 +17,7 @@ quark is a tiny, secure HTTP server from suckless.org designed to serve static f
 - **Fast**: Event-driven architecture
 - **Standards**: HTTP/1.1 compliant (GET/HEAD only)
 - **Virtual hosts**: Support for multiple domains
-- **TLS**: Optional TLS support
+- **TLS**: Plain HTTP; HTTPS requires separately configured TLS termination
 
 ---
 

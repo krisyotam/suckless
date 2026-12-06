@@ -6,7 +6,23 @@ surf is a simple web browser based on WebKit/GTK+.
 
 REQUIREMENTS
 
-  In order to build surf you need GTK+ and WebKit/GTK+ header files.
+  Building surf requires GTK 3, GCR 3 and WebKitGTK API 4.1 header files,
+  including the web extension module. API 4.1 uses libsoup 3.
+
+  Downloads require curl 7.73.0 or newer with an active OpenSSL backend
+  supporting X25519MLKEM768 (OpenSSL 3.5 or newer). They require TLS 1.3
+  and that hybrid group, allow only HTTPS including redirects, and fail
+  on unsupported builds or peers without a classical retry. User curl
+  configuration files are ignored. Cookie, referer and user-agent
+  arguments and normal certificate verification are retained.
+
+  Scheme-less non-file input and searches default to HTTPS. WebKit's
+  preceding download-response request and browser traffic still use its
+  networking backend policy. API 4.1 does not enforce TLS 1.3, hybrid-only
+  groups or HTTPS-only redirects/subresources. Explicit HTTP browsing
+  remains available. Curl's policy does not enforce a hybrid TLS leg to
+  an HTTPS proxy. Hybrid key exchange does not make certificates or
+  authentication post-quantum.
 
   In order to use the functionality of the url-bar, also install dmenu:
     http://tools.suckless.org/dmenu
