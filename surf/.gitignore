@@ -1,3 +1,7 @@
 *.o
 *.so
 surf
+
+/test-search
+/test-extensions
+/test-keys

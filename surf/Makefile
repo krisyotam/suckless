@@ -1,77 +1,40 @@
-# surf - simple browser
-# See LICENSE file for copyright and license details.
-.POSIX:
-
 include config.mk
 
-SRC = surf.c
-CSRC = common.c
-WEBEXTSRC = libsurf-webext.c
-OBJ = $(SRC:.c=.o)
-COBJ = $(CSRC:.c=.o)
-WEBEXTOBJ = $(WEBEXTSRC:.c=.o)
+OBJ = surf.o keys.o search.o extensions.o actions.o
+SAFECC = safecc
+keys.o actions.o extensions.o search.o: CC = $(SAFECC)
 
-all: options libsurf-webext.so surf
+surf: $(OBJ)
+	$(CC) $(LDFLAGS) -o $@ $(OBJ) $(LDLIBS)
 
-options:
-	@echo surf build options:
-	@echo "CC            = $(CC)"
-	@echo "CFLAGS        = $(SURFCFLAGS) $(CFLAGS)"
-	@echo "WEBEXTCFLAGS  = $(WEBEXTCFLAGS) $(CFLAGS)"
-	@echo "LDFLAGS       = $(LDFLAGS)"
-
-.c.o:
-	$(CC) $(SURFCFLAGS) $(CFLAGS) -c $<
+surf.o: keys.h actions.h extensions.h search.h
+actions.o: actions.h search.h
+search.o: search.h engines.h types/search-glib.h
+extensions.o: extensions.h types/ext-glib.h
+keys.o test-keys.o: config.h keys.h
 
 config.h:
 	cp config.def.h $@
 
-$(OBJ): config.h common.h config.mk
-$(COBJ): config.h common.h config.mk
-$(WEBEXTOBJ): config.h common.h config.mk
+check: test-search test-extensions test-keys
+	./test-search
+	./test-extensions
+	./test-keys
 
-$(WEBEXTOBJ): $(WEBEXTSRC)
-	$(CC) $(WEBEXTCFLAGS) $(CFLAGS) -c $(WEBEXTSRC)
-
-libsurf-webext.so: $(WEBEXTOBJ) $(COBJ)
-	$(CC) -shared -Wl,-soname,$@ $(LDFLAGS) -o $@ \
-	    $(WEBEXTOBJ) $(COBJ) $(WEBEXTLIBS)
-
-surf: $(OBJ) $(COBJ)
-	$(CC) $(SURFLDFLAGS) $(LDFLAGS) -o $@ $(OBJ) $(COBJ) $(LIBS)
+test-search: test-search.o search.o
+test-extensions: test-extensions.o extensions.o
+test-keys: test-keys.o keys.o
+test-search test-extensions test-keys:
+	$(CC) $(LDFLAGS) -o $@ $^ $(shell pkg-config --libs glib-2.0)
 
 clean:
-	rm -f surf $(OBJ) $(COBJ)
-	rm -f libsurf-webext.so $(WEBEXTOBJ)
+	rm -f surf $(OBJ) test-search test-search.o test-extensions test-extensions.o test-keys test-keys.o
 
-distclean: clean
-	rm -f config.h surf-$(VERSION).tar.gz
-
-dist: distclean
-	mkdir -p surf-$(VERSION)
-	cp -R LICENSE Makefile config.mk config.def.h README \
-	    surf-open.sh arg.h TODO.md surf.png \
-	    surf.1 $(SRC) $(WEBEXTSRC) surf-$(VERSION)
-	tar -cf surf-$(VERSION).tar surf-$(VERSION)
-	gzip surf-$(VERSION).tar
-	rm -rf surf-$(VERSION)
-
-install: all
-	mkdir -p $(DESTDIR)$(PREFIX)/bin
-	cp -f surf $(DESTDIR)$(PREFIX)/bin
-	chmod 755 $(DESTDIR)$(PREFIX)/bin/surf
-	mkdir -p $(DESTDIR)$(LIBDIR)
-	cp -f libsurf-webext.so $(DESTDIR)$(LIBDIR)
-	chmod 644 $(DESTDIR)$(LIBDIR)/libsurf-webext.so
-	mkdir -p $(DESTDIR)$(MANPREFIX)/man1
-	sed "s/VERSION/$(VERSION)/g" < surf.1 > $(DESTDIR)$(MANPREFIX)/man1/surf.1
-	chmod 644 $(DESTDIR)$(MANPREFIX)/man1/surf.1
+install: surf
+	install -Dm755 surf $(DESTDIR)$(PREFIX)/bin/surf
+	install -Dm644 surf.1 $(DESTDIR)$(MANPREFIX)/man1/surf.1
 
 uninstall:
-	rm -f $(DESTDIR)$(PREFIX)/bin/surf
-	rm -f $(DESTDIR)$(MANPREFIX)/man1/surf.1
-	rm -f $(DESTDIR)$(LIBDIR)/libsurf-webext.so
-	- rmdir $(DESTDIR)$(LIBDIR)
+	rm -f $(DESTDIR)$(PREFIX)/bin/surf $(DESTDIR)$(MANPREFIX)/man1/surf.1
 
-.SUFFIXES: .so .o .c
-.PHONY: all options clean-dist clean dist install uninstall
+.PHONY: check clean install uninstall

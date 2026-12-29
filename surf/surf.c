@@ -1,2165 +1,1571 @@
-/* See LICENSE file for copyright and license details.
- *
- * To understand surf, start reading main().
- */
-#include <sys/file.h>
-#include <sys/types.h>
-#include <sys/wait.h>
-#include <glib.h>
-#include <libgen.h>
-#include <limits.h>
-#include <pwd.h>
-#include <regex.h>
-#include <signal.h>
-#include <stdio.h>
+/* See LICENSE. Surf, a keyboard-driven CEF client for X11. */
+#include <X11/XKBlib.h>
+#include <X11/Xatom.h>
+#include <err.h>
+#include <gdk/gdkx.h>
+#include <gtk/gtk.h>
+#include <gtk/gtkx.h>
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
-#include <gdk/gdk.h>
-#include <gdk/gdkkeysyms.h>
-#include <gdk/gdkx.h>
-#include <glib/gstdio.h>
-#include <gtk/gtk.h>
-#include <gtk/gtkx.h>
-#include <gcr/gcr.h>
-#include <JavaScriptCore/JavaScript.h>
-#include <webkit2/webkit2.h>
-#include <X11/X.h>
-#include <X11/Xatom.h>
-#include <glib.h>
+#include <include/capi/cef_app_capi.h>
+#include <include/capi/cef_browser_capi.h>
+#include <include/capi/cef_client_capi.h>
+#include <include/capi/cef_parser_capi.h>
+#include <include/cef_api_hash.h>
+#include <include/cef_version.h>
 
-#include "arg.h"
-#include "common.h"
+#include "actions.h"
+#include "extensions.h"
+#include "keys.h"
+#include "search.h"
 
-#define LENGTH(x)               (sizeof(x) / sizeof(x[0]))
-#define CLEANMASK(mask)         (mask & (MODKEY|GDK_SHIFT_MASK))
-
-enum { AtomFind, AtomSearch, AtomGo, AtomUri, AtomLast };
-
-enum {
-	OnDoc   = WEBKIT_HIT_TEST_RESULT_CONTEXT_DOCUMENT,
-	OnLink  = WEBKIT_HIT_TEST_RESULT_CONTEXT_LINK,
-	OnImg   = WEBKIT_HIT_TEST_RESULT_CONTEXT_IMAGE,
-	OnMedia = WEBKIT_HIT_TEST_RESULT_CONTEXT_MEDIA,
-	OnEdit  = WEBKIT_HIT_TEST_RESULT_CONTEXT_EDITABLE,
-	OnBar   = WEBKIT_HIT_TEST_RESULT_CONTEXT_SCROLLBAR,
-	OnSel   = WEBKIT_HIT_TEST_RESULT_CONTEXT_SELECTION,
-	OnAny   = OnDoc | OnLink | OnImg | OnMedia | OnEdit | OnBar | OnSel,
-};
-
-typedef enum {
-	AcceleratedCanvas,
-	AccessMicrophone,
-	AccessWebcam,
-	CaretBrowsing,
-	Certificate,
-	CookiePolicies,
-	DiskCache,
-	DefaultCharset,
-	DNSPrefetch,
-	FileURLsCrossAccess,
-	FontSize,
-	FrameFlattening,
-	Geolocation,
-	HideBackground,
-	Inspector,
-	Java,
-	JavaScript,
-	KioskMode,
-	LoadImages,
-	MediaManualPlay,
-	Plugins,
-	PreferredLanguages,
-	RunInFullscreen,
-	ScrollBars,
-	ShowIndicators,
-	SiteQuirks,
-	SmoothScrolling,
-	SpellChecking,
-	SpellLanguages,
-	StrictTLS,
-	Style,
-	WebGL,
-	ZoomLevel,
-	ParameterLast
-} ParamName;
-
-typedef union {
-	int i;
-	float f;
-	const void *v;
-} Arg;
+#define DROP(p) ((p)->base.release(&(p)->base))
+#define BASE(t) { sizeof(t), retain, release, one, alive }
+#define HANDLER(t, name) \
+	static t name = { .base = BASE(t) }; \
+	static t *get##name(cef_client_t *c) { \
+		retain(&name.base); \
+		return &name; \
+	}
 
 typedef struct {
-	Arg val;
-	int prio;
-} Parameter;
-
-typedef struct Client {
-	GtkWidget *win;
-	WebKitWebView *view;
-	WebKitWebInspector *inspector;
-	WebKitFindController *finder;
-	WebKitHitTestResult *mousepos;
-	GTlsCertificate *cert, *failedcert;
-	GTlsCertificateFlags tlserr;
-	Window xid;
-	unsigned long pageid;
-	int progress, fullscreen, https, insecure, errorpage;
-	const char *title, *overtitle, *targeturi;
-	const char *needle;
-	struct Client *next;
-} Client;
-
-typedef struct {
-	guint mod;
-	guint keyval;
-	void (*func)(Client *c, const Arg *a);
-	const Arg arg;
+	const char *key;
+	const char *cmd;
 } Key;
 
 typedef struct {
-	unsigned int target;
-	unsigned int mask;
-	guint button;
-	void (*func)(Client *c, const Arg *a, WebKitHitTestResult *h);
-	const Arg arg;
-	unsigned int stopevent;
-} Button;
-
-typedef struct {
-	const char *uri;
-	Parameter config[ParameterLast];
-	regex_t re;
-} UriParameters;
-
-typedef struct {
-	char *regex;
-	char *file;
-	regex_t re;
-} SiteSpecific;
-
-/* Surf */
-static void usage(void);
-static void setup(void);
-static void sigchld(int unused);
-static void sighup(int unused);
-static char *buildfile(const char *path);
-static char *buildpath(const char *path);
-static char *untildepath(const char *path);
-static const char *getuserhomedir(const char *user);
-static const char *getcurrentuserhomedir(void);
-static Client *newclient(Client *c);
-static void loaduri(Client *c, const Arg *a);
-static const char *geturi(Client *c);
-static void setatom(Client *c, int a, const char *v);
-static const char *getatom(Client *c, int a);
-static void updatetitle(Client *c);
-static void gettogglestats(Client *c);
-static void getpagestats(Client *c);
-static WebKitCookieAcceptPolicy cookiepolicy_get(void);
-static char cookiepolicy_set(const WebKitCookieAcceptPolicy p);
-static void seturiparameters(Client *c, const char *uri, ParamName *params);
-static void setparameter(Client *c, int refresh, ParamName p, const Arg *a);
-static const char *getcert(const char *uri);
-static void setcert(Client *c, const char *file);
-static const char *getstyle(const char *uri);
-static void setstyle(Client *c, const char *file);
-static void runscript(Client *c);
-static void evalscript(Client *c, const char *jsstr, ...);
-static void updatewinid(Client *c);
-static void handleplumb(Client *c, const char *uri);
-static void newwindow(Client *c, const Arg *a, int noembed);
-static void spawn(Client *c, const Arg *a);
-static void msgext(Client *c, char type, const Arg *a);
-static void destroyclient(Client *c);
-static void cleanup(void);
-static void updatehistory(const char *u, const char *t);
-
-/* GTK/WebKit */
-static WebKitWebView *newview(Client *c, WebKitWebView *rv);
-static void initwebextensions(WebKitWebContext *wc, Client *c);
-static GtkWidget *createview(WebKitWebView *v, WebKitNavigationAction *a,
-                             Client *c);
-static gboolean buttonreleased(GtkWidget *w, GdkEvent *e, Client *c);
-static GdkFilterReturn processx(GdkXEvent *xevent, GdkEvent *event,
-                                gpointer d);
-static gboolean winevent(GtkWidget *w, GdkEvent *e, Client *c);
-static gboolean readpipe(GIOChannel *s, GIOCondition ioc, gpointer unused);
-static void showview(WebKitWebView *v, Client *c);
-static GtkWidget *createwindow(Client *c);
-static gboolean loadfailedtls(WebKitWebView *v, gchar *uri,
-                              GTlsCertificate *cert,
-                              GTlsCertificateFlags err, Client *c);
-static void loadchanged(WebKitWebView *v, WebKitLoadEvent e, Client *c);
-static void progresschanged(WebKitWebView *v, GParamSpec *ps, Client *c);
-static void titlechanged(WebKitWebView *view, GParamSpec *ps, Client *c);
-static void mousetargetchanged(WebKitWebView *v, WebKitHitTestResult *h,
-                               guint modifiers, Client *c);
-static gboolean permissionrequested(WebKitWebView *v,
-                                    WebKitPermissionRequest *r, Client *c);
-static gboolean decidepolicy(WebKitWebView *v, WebKitPolicyDecision *d,
-                             WebKitPolicyDecisionType dt, Client *c);
-static void decidenavigation(WebKitPolicyDecision *d, Client *c);
-static void decidenewwindow(WebKitPolicyDecision *d, Client *c);
-static void decideresource(WebKitPolicyDecision *d, Client *c);
-static void insecurecontent(WebKitWebView *v, WebKitInsecureContentEvent e,
-                            Client *c);
-static void downloadstarted(WebKitWebContext *wc, WebKitDownload *d,
-                            Client *c);
-static void responsereceived(WebKitDownload *d, GParamSpec *ps, Client *c);
-static void download(Client *c, WebKitURIResponse *r);
-static void webprocessterminated(WebKitWebView *v,
-                                 WebKitWebProcessTerminationReason r,
-                                 Client *c);
-static void closeview(WebKitWebView *v, Client *c);
-static void destroywin(GtkWidget* w, Client *c);
-
-/* Hotkeys */
-static void pasteuri(GtkClipboard *clipboard, const char *text, gpointer d);
-static void reload(Client *c, const Arg *a);
-static void print(Client *c, const Arg *a);
-static void showcert(Client *c, const Arg *a);
-static void clipboard(Client *c, const Arg *a);
-static void zoom(Client *c, const Arg *a);
-static void scrollv(Client *c, const Arg *a);
-static void scrollh(Client *c, const Arg *a);
-static void navigate(Client *c, const Arg *a);
-static void stop(Client *c, const Arg *a);
-static void toggle(Client *c, const Arg *a);
-static void togglefullscreen(Client *c, const Arg *a);
-static void togglecookiepolicy(Client *c, const Arg *a);
-static void toggleinspector(Client *c, const Arg *a);
-static void find(Client *c, const Arg *a);
-static void search(Client *c, const Arg *a);
-
-/* Buttons */
-static void clicknavigate(Client *c, const Arg *a, WebKitHitTestResult *h);
-static void clicknewwindow(Client *c, const Arg *a, WebKitHitTestResult *h);
-static void clickexternplayer(Client *c, const Arg *a, WebKitHitTestResult *h);
-
-static char winid[64];
-static char togglestats[12];
-static char pagestats[2];
-static Atom atoms[AtomLast];
-static Window embed;
-static int showxid;
-static int cookiepolicy;
-static Display *dpy;
-static Client *clients;
-static GdkDevice *gdkkb;
-static char *stylefile;
-static const char *useragent;
-static Parameter *curconfig;
-static int modparams[ParameterLast];
-static int pipein[2], pipeout[2];
-char *argv0;
-
-static ParamName loadtransient[] = {
-	Certificate,
-	CookiePolicies,
-	DiskCache,
-	DNSPrefetch,
-	FileURLsCrossAccess,
-	JavaScript,
-	LoadImages,
-	PreferredLanguages,
-	ShowIndicators,
-	StrictTLS,
-	ParameterLast
-};
-
-static ParamName loadcommitted[] = {
-	AcceleratedCanvas,
-//	AccessMicrophone,
-//	AccessWebcam,
-	CaretBrowsing,
-	DefaultCharset,
-	FontSize,
-	FrameFlattening,
-	Geolocation,
-	HideBackground,
-	Inspector,
-	Java,
-//	KioskMode,
-	MediaManualPlay,
-	Plugins,
-	RunInFullscreen,
-	ScrollBars,
-	SiteQuirks,
-	SmoothScrolling,
-	SpellChecking,
-	SpellLanguages,
-	Style,
-	ZoomLevel,
-	ParameterLast
-};
-
-static ParamName loadfinished[] = {
-	ParameterLast
-};
-
-/* configuration, allows nested code to access above variables */
-#include "config.h"
-
-void
-usage(void)
-{
-	die("usage: surf [-bBdDfFgGiIkKmMnNpPsStTvwxX]\n"
-	    "[-a cookiepolicies ] [-c cookiefile] [-C stylefile] [-e xid]\n"
-	    "[-r scriptfile] [-u useragent] [-z zoomlevel] [uri]\n");
-}
-
-void
-setup(void)
-{
-	GIOChannel *gchanin;
-	GdkDisplay *gdpy;
-	int i, j;
-
-	/* clean up any zombies immediately */
-	sigchld(0);
-	if (signal(SIGHUP, sighup) == SIG_ERR)
-		die("Can't install SIGHUP handler");
-
-	if (!(dpy = XOpenDisplay(NULL)))
-		die("Can't open default display");
-
-	/* atoms */
-	atoms[AtomFind] = XInternAtom(dpy, "_SURF_FIND", False);
-	atoms[AtomSearch] = XInternAtom(dpy, "_SURF_SEARCH", False);
-	atoms[AtomGo] = XInternAtom(dpy, "_SURF_GO", False);
-	atoms[AtomUri] = XInternAtom(dpy, "_SURF_URI", False);
-
-	gtk_init(NULL, NULL);
-
-	gdpy = gdk_display_get_default();
-
-	curconfig = defconfig;
-
-	/* dirs and files */
-	cookiefile  = buildfile(cookiefile);
-	historyfile = buildfile(historyfile);
-	scriptfile  = buildfile(scriptfile);
-	cachedir    = buildpath(cachedir);
-	certdir     = buildpath(certdir);
-
-	gdkkb = gdk_seat_get_keyboard(gdk_display_get_default_seat(gdpy));
-
-	if (pipe(pipeout) < 0 || pipe(pipein) < 0) {
-		fputs("Unable to create pipes\n", stderr);
-	} else {
-		gchanin = g_io_channel_unix_new(pipein[0]);
-		g_io_channel_set_encoding(gchanin, NULL, NULL);
-		g_io_channel_set_close_on_unref(gchanin, TRUE);
-		g_io_add_watch(gchanin, G_IO_IN, readpipe, NULL);
-	}
-
-
-	for (i = 0; i < LENGTH(certs); ++i) {
-		if (!regcomp(&(certs[i].re), certs[i].regex, REG_EXTENDED)) {
-			certs[i].file = g_strconcat(certdir, "/", certs[i].file,
-			                            NULL);
-		} else {
-			fprintf(stderr, "Could not compile regex: %s\n",
-			        certs[i].regex);
-			certs[i].regex = NULL;
-		}
-	}
-
-	if (!stylefile) {
-		styledir = buildpath(styledir);
-		for (i = 0; i < LENGTH(styles); ++i) {
-			if (!regcomp(&(styles[i].re), styles[i].regex,
-			    REG_EXTENDED)) {
-				styles[i].file = g_strconcat(styledir, "/",
-				                    styles[i].file, NULL);
-			} else {
-				fprintf(stderr, "Could not compile regex: %s\n",
-				        styles[i].regex);
-				styles[i].regex = NULL;
-			}
-		}
-		g_free(styledir);
-	} else {
-		stylefile = buildfile(stylefile);
-	}
-
-	for (i = 0; i < LENGTH(uriparams); ++i) {
-		if (regcomp(&(uriparams[i].re), uriparams[i].uri,
-		    REG_EXTENDED)) {
-			fprintf(stderr, "Could not compile regex: %s\n",
-			        uriparams[i].uri);
-			uriparams[i].uri = NULL;
-			continue;
-		}
-
-		/* copy default parameters with higher priority */
-		for (j = 0; j < ParameterLast; ++j) {
-			if (defconfig[j].prio >= uriparams[i].config[j].prio)
-				uriparams[i].config[j] = defconfig[j];
-		}
-	}
-}
-
-void
-sigchld(int unused)
-{
-	if (signal(SIGCHLD, sigchld) == SIG_ERR)
-		die("Can't install SIGCHLD handler");
-	while (waitpid(-1, NULL, WNOHANG) > 0)
-		;
-}
-
-void
-sighup(int unused)
-{
-	Arg a = { .i = 0 };
-	Client *c;
-
-	for (c = clients; c; c = c->next)
-		reload(c, &a);
-}
-
-char *
-buildfile(const char *path)
-{
-	char *dname, *bname, *bpath, *fpath;
-	FILE *f;
-
-	dname = g_path_get_dirname(path);
-	bname = g_path_get_basename(path);
-
-	bpath = buildpath(dname);
-	g_free(dname);
-
-	fpath = g_build_filename(bpath, bname, NULL);
-	g_free(bpath);
-	g_free(bname);
-
-	if (!(f = fopen(fpath, "a")))
-		die("Could not open file: %s\n", fpath);
-
-	g_chmod(fpath, 0600); /* always */
-	fclose(f);
-
-	return fpath;
-}
-
-static const char*
-getuserhomedir(const char *user)
-{
-	struct passwd *pw = getpwnam(user);
-
-	if (!pw)
-		die("Can't get user %s login information.\n", user);
-
-	return pw->pw_dir;
-}
-
-static const char*
-getcurrentuserhomedir(void)
-{
-	const char *homedir;
-	const char *user;
-	struct passwd *pw;
-
-	homedir = getenv("HOME");
-	if (homedir)
-		return homedir;
-
-	user = getenv("USER");
-	if (user)
-		return getuserhomedir(user);
-
-	pw = getpwuid(getuid());
-	if (!pw)
-		die("Can't get current user home directory\n");
-
-	return pw->pw_dir;
-}
-
-char *
-buildpath(const char *path)
-{
-	char *apath, *fpath;
-
-	if (path[0] == '~')
-		apath = untildepath(path);
-	else
-		apath = g_strdup(path);
-
-	/* creating directory */
-	if (g_mkdir_with_parents(apath, 0700) < 0)
-		die("Could not access directory: %s\n", apath);
-
-	fpath = realpath(apath, NULL);
-	g_free(apath);
-
-	return fpath;
-}
-
-char *
-untildepath(const char *path)
-{
-       char *apath, *name, *p;
-       const char *homedir;
-
-       if (path[1] == '/' || path[1] == '\0') {
-               p = (char *)&path[1];
-               homedir = getcurrentuserhomedir();
-       } else {
-               if ((p = strchr(path, '/')))
-                       name = g_strndup(&path[1], p - (path + 1));
-               else
-                       name = g_strdup(&path[1]);
-
-               homedir = getuserhomedir(name);
-               g_free(name);
-       }
-       apath = g_build_filename(homedir, p, NULL);
-       return apath;
-}
-
-Client *
-newclient(Client *rc)
-{
-	Client *c;
-
-	if (!(c = calloc(1, sizeof(Client))))
-		die("Cannot malloc!\n");
-
-	c->next = clients;
-	clients = c;
-
-	c->progress = 100;
-	c->view = newview(c, rc ? rc->view : NULL);
-
-	return c;
-}
-
-void
-loaduri(Client *c, const Arg *a)
-{
-	struct stat st;
-	char *url, *path, *apath;
-	const char *uri = a->v;
-
-	if (g_strcmp0(uri, "") == 0)
-		return;
-
-	if (g_str_has_prefix(uri, "http://")  ||
-	    g_str_has_prefix(uri, "https://") ||
-	    g_str_has_prefix(uri, "file://")  ||
-	    g_str_has_prefix(uri, "about:")) {
-		url = g_strdup(uri);
-	} else {
-		if (uri[0] == '~')
-			apath = untildepath(uri);
-		else
-			apath = (char *)uri;
-		if (!stat(apath, &st) && (path = realpath(apath, NULL))) {
-			url = g_strdup_printf("file://%s", path);
-			free(path);
-		} else {
-			url = g_strdup_printf("http://%s", uri);
-		}
-		if (apath != uri)
-			free(apath);
-	}
-
-	setatom(c, AtomUri, url);
-
-	if (strcmp(url, geturi(c)) == 0) {
-		reload(c, a);
-	} else {
-		webkit_web_view_load_uri(c->view, url);
-		updatetitle(c);
-	}
-
-	g_free(url);
-}
-
-void
-search(Client *c, const Arg *a)
-{
-	Arg arg;
+	cef_browser_t *browser;
+	cef_browser_host_t *host;
+	GtkWidget *view;
 	char *url;
-
-	url = g_strdup_printf(searchurl, a->v);
-	arg.v = url;
-	loaduri(c, &arg);
-
-	g_free(url);
-}
-
-const char *
-geturi(Client *c)
-{
-	const char *uri;
-
-	if (!(uri = webkit_web_view_get_uri(c->view)))
-		uri = "about:blank";
-	return uri;
-}
-
-void
-setatom(Client *c, int a, const char *v)
-{
-	XChangeProperty(dpy, c->xid,
-	                atoms[a], XA_STRING, 8, PropModeReplace,
-	                (unsigned char *)v, strlen(v) + 1);
-	XSync(dpy, False);
-}
-
-const char *
-getatom(Client *c, int a)
-{
-	static char buf[BUFSIZ];
-	Atom adummy;
-	int idummy;
-	unsigned long ldummy;
-	unsigned char *p = NULL;
-
-	XSync(dpy, False);
-	XGetWindowProperty(dpy, c->xid, atoms[a], 0L, BUFSIZ, False, XA_STRING,
-	                   &adummy, &idummy, &ldummy, &ldummy, &p);
-	if (p)
-		strncpy(buf, (char *)p, LENGTH(buf) - 1);
-	else
-		buf[0] = '\0';
-	XFree(p);
-
-	return buf;
-}
-
-void
-updatetitle(Client *c)
-{
 	char *title;
-	const char *name = c->overtitle ? c->overtitle :
-	                   c->title ? c->title : "";
+	cef_registration_t *registration;
+	int pending;
+	int mode;
+	int dark;
+	int closing;
+} Tab;
 
-	if (curconfig[ShowIndicators].val.i) {
-		gettogglestats(c);
-		getpagestats(c);
+typedef struct {
+	cef_string_visitor_t visitor;
+	int refs;
+	void (*callback)(const char *, void *);
+	void *data;
+} Source;
 
-		if (c->progress != 100)
-			title = g_strdup_printf("[%i%%] %s:%s | %s",
-			        c->progress, togglestats, pagestats, name);
-		else
-			title = g_strdup_printf("%s:%s | %s",
-			        togglestats, pagestats, name);
+static void retain(cef_base_ref_counted_t *base);
+static int release(cef_base_ref_counted_t *base);
+static int one(cef_base_ref_counted_t *base);
+static int alive(cef_base_ref_counted_t *base);
+static void prompt(const char *text);
+static void newtab(const char *url);
+static void selecttab(Tab *tab);
+static void refresh(void);
+static void find(const char *text, int forward, int next);
+static void closeall(void);
+static void hint(const char *mode, int key);
 
-		gtk_window_set_title(GTK_WINDOW(c->win), title);
-		g_free(title);
-	} else {
-		gtk_window_set_title(GTK_WINDOW(c->win), name);
-	}
+static GtkWidget *win, *stack, *bar, *entry, *status, *tabs, *menu;
+static GtkWidget *rows[7];
+static char *choices[G_N_ELEMENTS(rows)], *lastfind, *lastclosed;
+static int nchoices, selected, cycling, findforward, insert, hinting;
+static int showstatus, showtabs, quitting, nojs, noimages;
+static unsigned int timeout;
+static Display *display;
+static Window xid;
+static Atom uri, go, searchprop;
+static GList *pages;
+static Tab *cur;
+static char chord[8];
+static char *scriptfile, *stylefile, *historyfile;
+static int styles = 1, diskcache, inspector = 1, kiosk;
+static double initialzoom;
+static GHashTable *blocked;
+static cef_dev_tools_message_observer_t observer = {
+	.base = BASE(cef_dev_tools_message_observer_t)
+};
+static cef_app_t app = { .base = BASE(cef_app_t) };
+static cef_client_t client = { .base = BASE(cef_client_t) };
+static cef_browser_process_handler_t process = {
+	.base = BASE(cef_browser_process_handler_t)
+};
+HANDLER(cef_keyboard_handler_t, keyboard)
+HANDLER(cef_display_handler_t, screen)
+HANDLER(cef_focus_handler_t, focushandler)
+HANDLER(cef_life_span_handler_t, life)
+HANDLER(cef_download_handler_t, downloads)
+HANDLER(cef_request_handler_t, requests)
+HANDLER(cef_load_handler_t, loads)
+
+/* The app and its handlers have static storage. Visitors own a callback. */
+static void
+retain(cef_base_ref_counted_t *base)
+{
 }
 
-void
-gettogglestats(Client *c)
+static int
+release(cef_base_ref_counted_t *base)
 {
-	togglestats[0] = cookiepolicy_set(cookiepolicy_get());
-	togglestats[1] = curconfig[CaretBrowsing].val.i ?   'C' : 'c';
-	togglestats[2] = curconfig[Geolocation].val.i ?     'G' : 'g';
-	togglestats[3] = curconfig[DiskCache].val.i ?       'D' : 'd';
-	togglestats[4] = curconfig[LoadImages].val.i ?      'I' : 'i';
-	togglestats[5] = curconfig[JavaScript].val.i ?      'S' : 's';
-	togglestats[6] = curconfig[Plugins].val.i ?         'V' : 'v';
-	togglestats[7] = curconfig[Style].val.i ?           'M' : 'm';
-	togglestats[8] = curconfig[FrameFlattening].val.i ? 'F' : 'f';
-	togglestats[9] = curconfig[Certificate].val.i ?     'X' : 'x';
-	togglestats[10] = curconfig[StrictTLS].val.i ?      'T' : 't';
-	togglestats[11] = '\0';
-}
-
-void
-getpagestats(Client *c)
-{
-	if (c->https)
-		pagestats[0] = (c->tlserr || c->insecure) ?  'U' : 'T';
-	else
-		pagestats[0] = '-';
-	pagestats[1] = '\0';
-}
-
-WebKitCookieAcceptPolicy
-cookiepolicy_get(void)
-{
-	switch (((char *)curconfig[CookiePolicies].val.v)[cookiepolicy]) {
-	case 'a':
-		return WEBKIT_COOKIE_POLICY_ACCEPT_NEVER;
-	case '@':
-		return WEBKIT_COOKIE_POLICY_ACCEPT_NO_THIRD_PARTY;
-	default: /* fallthrough */
-	case 'A':
-		return WEBKIT_COOKIE_POLICY_ACCEPT_ALWAYS;
-	}
-}
-
-char
-cookiepolicy_set(const WebKitCookieAcceptPolicy p)
-{
-	switch (p) {
-	case WEBKIT_COOKIE_POLICY_ACCEPT_NEVER:
-		return 'a';
-	case WEBKIT_COOKIE_POLICY_ACCEPT_NO_THIRD_PARTY:
-		return '@';
-	default: /* fallthrough */
-	case WEBKIT_COOKIE_POLICY_ACCEPT_ALWAYS:
-		return 'A';
-	}
-}
-
-void
-seturiparameters(Client *c, const char *uri, ParamName *params)
-{
-	Parameter *config, *uriconfig = NULL;
-	int i, p;
-
-	for (i = 0; i < LENGTH(uriparams); ++i) {
-		if (uriparams[i].uri &&
-		    !regexec(&(uriparams[i].re), uri, 0, NULL, 0)) {
-			uriconfig = uriparams[i].config;
-			break;
-		}
-	}
-
-	curconfig = uriconfig ? uriconfig : defconfig;
-
-	for (i = 0; (p = params[i]) != ParameterLast; ++i) {
-		switch(p) {
-		default: /* FALLTHROUGH */
-			if (!(defconfig[p].prio < curconfig[p].prio ||
-			    defconfig[p].prio < modparams[p]))
-				continue;
-		case Certificate:
-		case CookiePolicies:
-		case Style:
-			setparameter(c, 0, p, &curconfig[p].val);
-		}
-	}
-}
-
-void
-setparameter(Client *c, int refresh, ParamName p, const Arg *a)
-{
-	GdkRGBA bgcolor = { 0 };
-	WebKitSettings *s = webkit_web_view_get_settings(c->view);
-	
-    modparams[p] = curconfig[p].prio;
-
-	switch (p) {
-	case AcceleratedCanvas:
-		webkit_settings_set_enable_accelerated_2d_canvas(s, a->i);
-		break;
-	case AccessMicrophone:
-		return; /* do nothing */
-	case AccessWebcam:
-		return; /* do nothing */
-	case CaretBrowsing:
-		webkit_settings_set_enable_caret_browsing(s, a->i);
-		refresh = 0;
-		break;
-	case Certificate:
-		if (a->i)
-			setcert(c, geturi(c));
-		return; /* do not update */
-	case CookiePolicies:
-		webkit_cookie_manager_set_accept_policy(
-		    webkit_web_context_get_cookie_manager(
-		    webkit_web_view_get_context(c->view)),
-		    cookiepolicy_get());
-		refresh = 0;
-		break;
-	case DiskCache:
-		webkit_web_context_set_cache_model(
-		    webkit_web_view_get_context(c->view), a->i ?
-		    WEBKIT_CACHE_MODEL_WEB_BROWSER :
-		    WEBKIT_CACHE_MODEL_DOCUMENT_VIEWER);
-		return; /* do not update */
-	case DefaultCharset:
-		webkit_settings_set_default_charset(s, a->v);
-		return; /* do not update */
-	case DNSPrefetch:
-		webkit_settings_set_enable_dns_prefetching(s, a->i);
-		return; /* do not update */
-	case FileURLsCrossAccess:
-		webkit_settings_set_allow_file_access_from_file_urls(s, a->i);
-		webkit_settings_set_allow_universal_access_from_file_urls(s, a->i);
-		return; /* do not update */
-	case FontSize:
-		webkit_settings_set_default_font_size(s, a->i);
-		return; /* do not update */
-	case FrameFlattening:
-		webkit_settings_set_enable_frame_flattening(s, a->i);
-		break;
-	case Geolocation:
-		refresh = 0;
-		break;
-	case HideBackground:
-		if (a->i)
-			webkit_web_view_set_background_color(c->view, &bgcolor);
-		return; /* do not update */
-	case Inspector:
-		webkit_settings_set_enable_developer_extras(s, a->i);
-		return; /* do not update */
-	case Java:
-		webkit_settings_set_enable_java(s, a->i);
-		return; /* do not update */
-	case JavaScript:
-		webkit_settings_set_enable_javascript(s, a->i);
-		break;
-	case KioskMode:
-		return; /* do nothing */
-	case LoadImages:
-		webkit_settings_set_auto_load_images(s, a->i);
-		break;
-	case MediaManualPlay:
-		webkit_settings_set_media_playback_requires_user_gesture(s, a->i);
-		break;
-	case Plugins:
-		webkit_settings_set_enable_plugins(s, a->i);
-		break;
-	case PreferredLanguages:
-		return; /* do nothing */
-	case RunInFullscreen:
-		return; /* do nothing */
-	case ScrollBars:
-		/* Disabled until we write some WebKitWebExtension for
-		 * manipulating the DOM directly.
-		enablescrollbars = !enablescrollbars;
-		evalscript(c, "document.documentElement.style.overflow = '%s'",
-		    enablescrollbars ? "auto" : "hidden");
-		*/
-		return; /* do not update */
-	case ShowIndicators:
-		break;
-	case SmoothScrolling:
-		webkit_settings_set_enable_smooth_scrolling(s, a->i);
-		return; /* do not update */
-	case SiteQuirks:
-		webkit_settings_set_enable_site_specific_quirks(s, a->i);
-		break;
-	case SpellChecking:
-		webkit_web_context_set_spell_checking_enabled(
-		    webkit_web_view_get_context(c->view), a->i);
-		return; /* do not update */
-	case SpellLanguages:
-		return; /* do nothing */
-	case StrictTLS:
-		webkit_web_context_set_tls_errors_policy(
-		    webkit_web_view_get_context(c->view), a->i ?
-		    WEBKIT_TLS_ERRORS_POLICY_FAIL :
-		    WEBKIT_TLS_ERRORS_POLICY_IGNORE);
-		break;
-	case Style:
-		webkit_user_content_manager_remove_all_style_sheets(
-		    webkit_web_view_get_user_content_manager(c->view));
-		if (a->i)
-			setstyle(c, getstyle(geturi(c)));
-		refresh = 0;
-		break;
-	case WebGL:
-		webkit_settings_set_enable_webgl(s, a->i);
-		break;
-	case ZoomLevel:
-		webkit_web_view_set_zoom_level(c->view, a->f);
-		return; /* do not update */
-	default:
-		return; /* do nothing */
-	}
-
-	updatetitle(c);
-	if (refresh)
-		reload(c, a);
-}
-
-const char *
-getcert(const char *uri)
-{
-	int i;
-
-	for (i = 0; i < LENGTH(certs); ++i) {
-		if (certs[i].regex &&
-		    !regexec(&(certs[i].re), uri, 0, NULL, 0))
-			return certs[i].file;
-	}
-
-	return NULL;
-}
-
-void
-setcert(Client *c, const char *uri)
-{
-	const char *file = getcert(uri);
-	char *host;
-	GTlsCertificate *cert;
-
-	if (!file)
-		return;
-
-	if (!(cert = g_tls_certificate_new_from_file(file, NULL))) {
-		fprintf(stderr, "Could not read certificate file: %s\n", file);
-		return;
-	}
-
-	if ((uri = strstr(uri, "https://"))) {
-		uri += sizeof("https://") - 1;
-		host = g_strndup(uri, strchr(uri, '/') - uri);
-		webkit_web_context_allow_tls_certificate_for_host(
-		    webkit_web_view_get_context(c->view), cert, host);
-		g_free(host);
-	}
-
-	g_object_unref(cert);
-
-}
-
-const char *
-getstyle(const char *uri)
-{
-	int i;
-
-	if (stylefile)
-		return stylefile;
-
-	for (i = 0; i < LENGTH(styles); ++i) {
-		if (styles[i].regex &&
-		    !regexec(&(styles[i].re), uri, 0, NULL, 0))
-			return styles[i].file;
-	}
-
-	return "";
-}
-
-void
-setstyle(Client *c, const char *file)
-{
-	gchar *style;
-
-	if (!g_file_get_contents(file, &style, NULL, NULL)) {
-		fprintf(stderr, "Could not read style file: %s\n", file);
-		return;
-	}
-
-	webkit_user_content_manager_add_style_sheet(
-	    webkit_web_view_get_user_content_manager(c->view),
-	    webkit_user_style_sheet_new(style,
-	    WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES,
-	    WEBKIT_USER_STYLE_LEVEL_USER,
-	    NULL, NULL));
-
-	g_free(style);
-}
-
-void
-runscript(Client *c)
-{
-	gchar *script;
-	gsize l;
-
-	if (g_file_get_contents(scriptfile, &script, &l, NULL) && l)
-		evalscript(c, "%s", script);
-	g_free(script);
-}
-
-void
-evalscript(Client *c, const char *jsstr, ...)
-{
-	va_list ap;
-	gchar *script;
-
-	va_start(ap, jsstr);
-	script = g_strdup_vprintf(jsstr, ap);
-	va_end(ap);
-
-	webkit_web_view_run_javascript(c->view, script, NULL, NULL, NULL);
-	g_free(script);
-}
-
-void
-updatewinid(Client *c)
-{
-	snprintf(winid, LENGTH(winid), "%lu", c->xid);
-}
-
-void
-handleplumb(Client *c, const char *uri)
-{
-	Arg a = (Arg)PLUMB(uri);
-	spawn(c, &a);
-}
-
-void
-newwindow(Client *c, const Arg *a, int noembed)
-{
-	int i = 0;
-	char tmp[64];
-	const char *cmd[29], *uri;
-	const Arg arg = { .v = cmd };
-
-	cmd[i++] = argv0;
-	cmd[i++] = "-a";
-	cmd[i++] = curconfig[CookiePolicies].val.v;
-	cmd[i++] = curconfig[ScrollBars].val.i ? "-B" : "-b";
-	if (cookiefile && g_strcmp0(cookiefile, "")) {
-		cmd[i++] = "-c";
-		cmd[i++] = cookiefile;
-	}
-	if (stylefile && g_strcmp0(stylefile, "")) {
-		cmd[i++] = "-C";
-		cmd[i++] = stylefile;
-	}
-	cmd[i++] = curconfig[DiskCache].val.i ? "-D" : "-d";
-	if (embed && !noembed) {
-		cmd[i++] = "-e";
-		snprintf(tmp, LENGTH(tmp), "%lu", embed);
-		cmd[i++] = tmp;
-	}
-	cmd[i++] = curconfig[RunInFullscreen].val.i ? "-F" : "-f" ;
-	cmd[i++] = curconfig[Geolocation].val.i ?     "-G" : "-g" ;
-	cmd[i++] = curconfig[LoadImages].val.i ?      "-I" : "-i" ;
-	cmd[i++] = curconfig[KioskMode].val.i ?       "-K" : "-k" ;
-	cmd[i++] = curconfig[Style].val.i ?           "-M" : "-m" ;
-	cmd[i++] = curconfig[Inspector].val.i ?       "-N" : "-n" ;
-	cmd[i++] = curconfig[Plugins].val.i ?         "-P" : "-p" ;
-	if (scriptfile && g_strcmp0(scriptfile, "")) {
-		cmd[i++] = "-r";
-		cmd[i++] = scriptfile;
-	}
-	cmd[i++] = curconfig[JavaScript].val.i ? "-S" : "-s";
-	cmd[i++] = curconfig[StrictTLS].val.i ? "-T" : "-t";
-	if (fulluseragent && g_strcmp0(fulluseragent, "")) {
-		cmd[i++] = "-u";
-		cmd[i++] = fulluseragent;
-	}
-	if (showxid)
-		cmd[i++] = "-w";
-	cmd[i++] = curconfig[Certificate].val.i ? "-X" : "-x" ;
-	/* do not keep zoom level */
-	cmd[i++] = "--";
-	if ((uri = a->v))
-		cmd[i++] = uri;
-	cmd[i] = NULL;
-
-	spawn(c, &arg);
-}
-
-void
-spawn(Client *c, const Arg *a)
-{
-	if (fork() == 0) {
-		if (dpy)
-			close(ConnectionNumber(dpy));
-		close(pipein[0]);
-		close(pipeout[1]);
-		setsid();
-		execvp(((char **)a->v)[0], (char **)a->v);
-		fprintf(stderr, "%s: execvp %s", argv0, ((char **)a->v)[0]);
-		perror(" failed");
-		exit(1);
-	}
-}
-
-void
-destroyclient(Client *c)
-{
-	Client *p;
-
-	webkit_web_view_stop_loading(c->view);
-	/* Not needed, has already been called
-	gtk_widget_destroy(c->win);
-	 */
-
-	for (p = clients; p && p->next != c; p = p->next)
-		;
-	if (p)
-		p->next = c->next;
-	else
-		clients = c->next;
-	free(c);
-}
-
-void
-cleanup(void)
-{
-	while (clients)
-		destroyclient(clients);
-
-	close(pipein[0]);
-	close(pipeout[1]);
-	g_free(cookiefile);
-	g_free(historyfile);
-	g_free(scriptfile);
-	g_free(stylefile);
-	g_free(cachedir);
-	XCloseDisplay(dpy);
-}
-
-void
-updatehistory(const char *u, const char *t)
-{
-	FILE *f;
-	f = fopen(historyfile, "a+");
-
-	char b[20];
-	time_t now = time (0);
-	strftime (b, 20, "%Y-%m-%d %H:%M:%S", localtime (&now));
-	fputs(b, f);
-
-	fprintf(f, " %s %s\n", u, t);
-	fclose(f);
-}
-
-WebKitWebView *
-newview(Client *c, WebKitWebView *rv)
-{
-	WebKitWebView *v;
-	WebKitSettings *settings;
-	WebKitWebContext *context;
-	WebKitCookieManager *cookiemanager;
-	WebKitUserContentManager *contentmanager;
-
-	/* Webview */
-	if (rv) {
-		v = WEBKIT_WEB_VIEW(webkit_web_view_new_with_related_view(rv));
-	} else {
-		settings = webkit_settings_new_with_settings(
-		   "allow-file-access-from-file-urls", curconfig[FileURLsCrossAccess].val.i,
-		   "allow-universal-access-from-file-urls", curconfig[FileURLsCrossAccess].val.i,
-		   "auto-load-images", curconfig[LoadImages].val.i,
-		   "default-charset", curconfig[DefaultCharset].val.v,
-		   "default-font-size", curconfig[FontSize].val.i,
-		   "enable-caret-browsing", curconfig[CaretBrowsing].val.i,
-		   "enable-developer-extras", curconfig[Inspector].val.i,
-		   "enable-dns-prefetching", curconfig[DNSPrefetch].val.i,
-		   "enable-frame-flattening", curconfig[FrameFlattening].val.i,
-		   "enable-html5-database", curconfig[DiskCache].val.i,
-		   "enable-html5-local-storage", curconfig[DiskCache].val.i,
-		   "enable-java", curconfig[Java].val.i,
-		   "enable-javascript", curconfig[JavaScript].val.i,
-		   "enable-plugins", curconfig[Plugins].val.i,
-		   "enable-accelerated-2d-canvas", curconfig[AcceleratedCanvas].val.i,
-		   "enable-site-specific-quirks", curconfig[SiteQuirks].val.i,
-		   "enable-smooth-scrolling", curconfig[SmoothScrolling].val.i,
-		   "enable-webgl", curconfig[WebGL].val.i,
-		   "media-playback-requires-user-gesture", curconfig[MediaManualPlay].val.i,
-		   NULL);
-/* For more interesting settings, have a look at
- * http://webkitgtk.org/reference/webkit2gtk/stable/WebKitSettings.html */
-
-		if (strcmp(fulluseragent, "")) {
-			webkit_settings_set_user_agent(settings, fulluseragent);
-		} else if (surfuseragent) {
-			webkit_settings_set_user_agent_with_application_details(
-			    settings, "Surf", VERSION);
-		}
-		useragent = webkit_settings_get_user_agent(settings);
-
-		contentmanager = webkit_user_content_manager_new();
-
-		context = webkit_web_context_new_with_website_data_manager(
-		          webkit_website_data_manager_new(
-		          "base-cache-directory", cachedir,
-		          "base-data-directory", cachedir,
-		          NULL));
-
-		cookiemanager = webkit_web_context_get_cookie_manager(context);
-
-		/* rendering process model, can be a shared unique one
-		 * or one for each view */
-		webkit_web_context_set_process_model(context,
-		    WEBKIT_PROCESS_MODEL_MULTIPLE_SECONDARY_PROCESSES);
-		/* TLS */
-		webkit_web_context_set_tls_errors_policy(context,
-		    curconfig[StrictTLS].val.i ? WEBKIT_TLS_ERRORS_POLICY_FAIL :
-		    WEBKIT_TLS_ERRORS_POLICY_IGNORE);
-		/* disk cache */
-		webkit_web_context_set_cache_model(context,
-		    curconfig[DiskCache].val.i ? WEBKIT_CACHE_MODEL_WEB_BROWSER :
-		    WEBKIT_CACHE_MODEL_DOCUMENT_VIEWER);
-
-		/* Currently only works with text file to be compatible with curl */
-		webkit_cookie_manager_set_persistent_storage(cookiemanager,
-		    cookiefile, WEBKIT_COOKIE_PERSISTENT_STORAGE_TEXT);
-		/* cookie policy */
-		webkit_cookie_manager_set_accept_policy(cookiemanager,
-		    cookiepolicy_get());
-		/* languages */
-		webkit_web_context_set_preferred_languages(context,
-		    curconfig[PreferredLanguages].val.v);
-		webkit_web_context_set_spell_checking_languages(context,
-		    curconfig[SpellLanguages].val.v);
-		webkit_web_context_set_spell_checking_enabled(context,
-		    curconfig[SpellChecking].val.i);
-
-		g_signal_connect(G_OBJECT(context), "download-started",
-		                 G_CALLBACK(downloadstarted), c);
-		g_signal_connect(G_OBJECT(context), "initialize-web-extensions",
-		                 G_CALLBACK(initwebextensions), c);
-
-		v = g_object_new(WEBKIT_TYPE_WEB_VIEW,
-		    "settings", settings,
-		    "user-content-manager", contentmanager,
-		    "web-context", context,
-		    NULL);
-	}
-
-	g_signal_connect(G_OBJECT(v), "notify::estimated-load-progress",
-			 G_CALLBACK(progresschanged), c);
-	g_signal_connect(G_OBJECT(v), "notify::title",
-			 G_CALLBACK(titlechanged), c);
-	g_signal_connect(G_OBJECT(v), "button-release-event",
-			 G_CALLBACK(buttonreleased), c);
-	g_signal_connect(G_OBJECT(v), "close",
-			G_CALLBACK(closeview), c);
-	g_signal_connect(G_OBJECT(v), "create",
-			 G_CALLBACK(createview), c);
-	g_signal_connect(G_OBJECT(v), "decide-policy",
-			 G_CALLBACK(decidepolicy), c);
-	g_signal_connect(G_OBJECT(v), "insecure-content-detected",
-			 G_CALLBACK(insecurecontent), c);
-	g_signal_connect(G_OBJECT(v), "load-failed-with-tls-errors",
-			 G_CALLBACK(loadfailedtls), c);
-	g_signal_connect(G_OBJECT(v), "load-changed",
-			 G_CALLBACK(loadchanged), c);
-	g_signal_connect(G_OBJECT(v), "mouse-target-changed",
-			 G_CALLBACK(mousetargetchanged), c);
-	g_signal_connect(G_OBJECT(v), "permission-request",
-			 G_CALLBACK(permissionrequested), c);
-	g_signal_connect(G_OBJECT(v), "ready-to-show",
-			 G_CALLBACK(showview), c);
-	g_signal_connect(G_OBJECT(v), "web-process-terminated",
-			 G_CALLBACK(webprocessterminated), c);
-
-	return v;
-}
-
-static gboolean
-readpipe(GIOChannel *s, GIOCondition ioc, gpointer unused)
-{
-	static char msg[MSGBUFSZ], msgsz;
-	GError *gerr = NULL;
-
-	if (g_io_channel_read_chars(s, msg, sizeof(msg), NULL, &gerr) !=
-	    G_IO_STATUS_NORMAL) {
-		fprintf(stderr, "surf: error reading pipe: %s\n",
-		        gerr->message);
-		g_error_free(gerr);
-		return TRUE;
-	}
-	if ((msgsz = msg[0]) < 3) {
-		fprintf(stderr, "surf: message too short: %d\n", msgsz);
-		return TRUE;
-	}
-
-	switch (msg[2]) {
-	case 'i':
-		close(pipein[1]);
-		close(pipeout[0]);
-		break;
-	}
-
-	return TRUE;
-}
-
-void
-initwebextensions(WebKitWebContext *wc, Client *c)
-{
-	GVariant *gv;
-
-	if (!pipeout[0] || !pipein[1])
-		return;
-
-	gv = g_variant_new("(ii)", pipeout[0], pipein[1]);
-
-	webkit_web_context_set_web_extensions_initialization_user_data(wc, gv);
-	webkit_web_context_set_web_extensions_directory(wc, WEBEXTDIR);
-}
-
-GtkWidget *
-createview(WebKitWebView *v, WebKitNavigationAction *a, Client *c)
-{
-	Client *n;
-
-	switch (webkit_navigation_action_get_navigation_type(a)) {
-	case WEBKIT_NAVIGATION_TYPE_OTHER: /* fallthrough */
-		/*
-		 * popup windows of type “other” are almost always triggered
-		 * by user gesture, so inverse the logic here
-		 */
-/* instead of this, compare destination uri to mouse-over uri for validating window */
-		if (webkit_navigation_action_is_user_gesture(a))
-			return NULL;
-	case WEBKIT_NAVIGATION_TYPE_LINK_CLICKED: /* fallthrough */
-	case WEBKIT_NAVIGATION_TYPE_FORM_SUBMITTED: /* fallthrough */
-	case WEBKIT_NAVIGATION_TYPE_BACK_FORWARD: /* fallthrough */
-	case WEBKIT_NAVIGATION_TYPE_RELOAD: /* fallthrough */
-	case WEBKIT_NAVIGATION_TYPE_FORM_RESUBMITTED:
-		n = newclient(c);
-		break;
-	default:
-		return NULL;
-	}
-
-	return GTK_WIDGET(n->view);
-}
-
-gboolean
-buttonreleased(GtkWidget *w, GdkEvent *e, Client *c)
-{
-	WebKitHitTestResultContext element;
-	int i;
-
-	element = webkit_hit_test_result_get_context(c->mousepos);
-
-	for (i = 0; i < LENGTH(buttons); ++i) {
-		if (element & buttons[i].target &&
-		    e->button.button == buttons[i].button &&
-		    CLEANMASK(e->button.state) == CLEANMASK(buttons[i].mask) &&
-		    buttons[i].func) {
-			buttons[i].func(c, &buttons[i].arg, c->mousepos);
-			return buttons[i].stopevent;
-		}
-	}
-
-	return FALSE;
-}
-
-GdkFilterReturn
-processx(GdkXEvent *e, GdkEvent *event, gpointer d)
-{
-	Client *c = (Client *)d;
-	XPropertyEvent *ev;
-	Arg a;
-
-	if (((XEvent *)e)->type == PropertyNotify) {
-		ev = &((XEvent *)e)->xproperty;
-		if (ev->state == PropertyNewValue) {
-			if (ev->atom == atoms[AtomFind]) {
-				find(c, NULL);
-
-				return GDK_FILTER_REMOVE;
-			} else if (ev->atom == atoms[AtomSearch]) {
-				a.v = getatom(c, AtomSearch);
-				search(c, &a);
-			} else if (ev->atom == atoms[AtomGo]) {
-				a.v = getatom(c, AtomGo);
-				loaduri(c, &a);
-
-				return GDK_FILTER_REMOVE;
-			}
-		}
-	}
-	return GDK_FILTER_CONTINUE;
-}
-
-gboolean
-winevent(GtkWidget *w, GdkEvent *e, Client *c)
-{
-	int i;
-
-	switch (e->type) {
-	case GDK_ENTER_NOTIFY:
-		c->overtitle = c->targeturi;
-		updatetitle(c);
-		break;
-	case GDK_KEY_PRESS:
-		if (!curconfig[KioskMode].val.i) {
-			for (i = 0; i < LENGTH(keys); ++i) {
-				if (gdk_keyval_to_lower(e->key.keyval) ==
-				    keys[i].keyval &&
-				    CLEANMASK(e->key.state) == keys[i].mod &&
-				    keys[i].func) {
-					updatewinid(c);
-					keys[i].func(c, &(keys[i].arg));
-					return TRUE;
-				}
-			}
-		}
-	case GDK_LEAVE_NOTIFY:
-		c->overtitle = NULL;
-		updatetitle(c);
-		break;
-	case GDK_WINDOW_STATE:
-		if (e->window_state.changed_mask ==
-		    GDK_WINDOW_STATE_FULLSCREEN)
-			c->fullscreen = e->window_state.new_window_state &
-			                GDK_WINDOW_STATE_FULLSCREEN;
-		break;
-	default:
-		break;
-	}
-
-	return FALSE;
-}
-
-void
-showview(WebKitWebView *v, Client *c)
-{
-	GdkRGBA bgcolor = { 0 };
-	GdkWindow *gwin;
-
-	c->finder = webkit_web_view_get_find_controller(c->view);
-	c->inspector = webkit_web_view_get_inspector(c->view);
-
-	c->pageid = webkit_web_view_get_page_id(c->view);
-	c->win = createwindow(c);
-
-	gtk_container_add(GTK_CONTAINER(c->win), GTK_WIDGET(c->view));
-	gtk_widget_show_all(c->win);
-	gtk_widget_grab_focus(GTK_WIDGET(c->view));
-
-	gwin = gtk_widget_get_window(GTK_WIDGET(c->win));
-	c->xid = gdk_x11_window_get_xid(gwin);
-	updatewinid(c);
-	if (showxid) {
-		gdk_display_sync(gtk_widget_get_display(c->win));
-		puts(winid);
-		fflush(stdout);
-	}
-
-	if (curconfig[HideBackground].val.i)
-		webkit_web_view_set_background_color(c->view, &bgcolor);
-
-	if (!curconfig[KioskMode].val.i) {
-		gdk_window_set_events(gwin, GDK_ALL_EVENTS_MASK);
-		gdk_window_add_filter(gwin, processx, c);
-	}
-
-	if (curconfig[RunInFullscreen].val.i)
-		togglefullscreen(c, NULL);
-
-	if (curconfig[ZoomLevel].val.f != 1.0)
-		webkit_web_view_set_zoom_level(c->view,
-		                               curconfig[ZoomLevel].val.f);
-
-	setatom(c, AtomFind, "");
-	setatom(c, AtomUri, "about:blank");
-}
-
-GtkWidget *
-createwindow(Client *c)
-{
-	char *wmstr;
-	GtkWidget *w;
-
-	if (embed) {
-		w = gtk_plug_new(embed);
-	} else {
-		w = gtk_window_new(GTK_WINDOW_TOPLEVEL);
-
-		wmstr = g_path_get_basename(argv0);
-		gtk_window_set_wmclass(GTK_WINDOW(w), wmstr, "Surf");
-		g_free(wmstr);
-
-		wmstr = g_strdup_printf("%s[%lu]", "Surf", c->pageid);
-		gtk_window_set_role(GTK_WINDOW(w), wmstr);
-		g_free(wmstr);
-
-		gtk_window_set_default_size(GTK_WINDOW(w), winsize[0], winsize[1]);
-	}
-
-	g_signal_connect(G_OBJECT(w), "destroy",
-	                 G_CALLBACK(destroywin), c);
-	g_signal_connect(G_OBJECT(w), "enter-notify-event",
-	                 G_CALLBACK(winevent), c);
-	g_signal_connect(G_OBJECT(w), "key-press-event",
-	                 G_CALLBACK(winevent), c);
-	g_signal_connect(G_OBJECT(w), "leave-notify-event",
-	                 G_CALLBACK(winevent), c);
-	g_signal_connect(G_OBJECT(w), "window-state-event",
-	                 G_CALLBACK(winevent), c);
-
-	return w;
-}
-
-gboolean
-loadfailedtls(WebKitWebView *v, gchar *uri, GTlsCertificate *cert,
-              GTlsCertificateFlags err, Client *c)
-{
-	GString *errmsg = g_string_new(NULL);
-	gchar *html, *pem;
-
-	c->failedcert = g_object_ref(cert);
-	c->tlserr = err;
-	c->errorpage = 1;
-
-	if (err & G_TLS_CERTIFICATE_UNKNOWN_CA)
-		g_string_append(errmsg,
-		    "The signing certificate authority is not known.<br>");
-	if (err & G_TLS_CERTIFICATE_BAD_IDENTITY)
-		g_string_append(errmsg,
-		    "The certificate does not match the expected identity "
-		    "of the site that it was retrieved from.<br>");
-	if (err & G_TLS_CERTIFICATE_NOT_ACTIVATED)
-		g_string_append(errmsg,
-		    "The certificate's activation time "
-		    "is still in the future.<br>");
-	if (err & G_TLS_CERTIFICATE_EXPIRED)
-		g_string_append(errmsg, "The certificate has expired.<br>");
-	if (err & G_TLS_CERTIFICATE_REVOKED)
-		g_string_append(errmsg,
-		    "The certificate has been revoked according to "
-		    "the GTlsConnection's certificate revocation list.<br>");
-	if (err & G_TLS_CERTIFICATE_INSECURE)
-		g_string_append(errmsg,
-		    "The certificate's algorithm is considered insecure.<br>");
-	if (err & G_TLS_CERTIFICATE_GENERIC_ERROR)
-		g_string_append(errmsg,
-		    "Some error occurred validating the certificate.<br>");
-
-	g_object_get(cert, "certificate-pem", &pem, NULL);
-	html = g_strdup_printf("<p>Could not validate TLS for “%s”<br>%s</p>"
-	                       "<p>You can inspect the following certificate "
-	                       "with Ctrl-t (default keybinding).</p>"
-	                       "<p><pre>%s</pre></p>", uri, errmsg->str, pem);
-	g_free(pem);
-	g_string_free(errmsg, TRUE);
-
-	webkit_web_view_load_alternate_html(c->view, html, uri, NULL);
-	g_free(html);
-
-	return TRUE;
-}
-
-
-void
-loadchanged(WebKitWebView *v, WebKitLoadEvent e, Client *c)
-{
-	const char *uri = geturi(c);
-
-	switch (e) {
-	case WEBKIT_LOAD_STARTED:
-		setatom(c, AtomUri, uri);
-		c->title = uri;
-		c->https = c->insecure = 0;
-		seturiparameters(c, uri, loadtransient);
-		if (c->errorpage)
-			c->errorpage = 0;
-		else
-			g_clear_object(&c->failedcert);
-		break;
-	case WEBKIT_LOAD_REDIRECTED:
-		setatom(c, AtomUri, uri);
-		c->title = uri;
-		seturiparameters(c, uri, loadtransient);
-		break;
-	case WEBKIT_LOAD_COMMITTED:
-		seturiparameters(c, uri, loadcommitted);
-		c->https = webkit_web_view_get_tls_info(c->view, &c->cert,
-		                                        &c->tlserr);
-		break;
-	case WEBKIT_LOAD_FINISHED:
-		seturiparameters(c, uri, loadfinished);
-		updatehistory(uri, c->title);
-		/* Disabled until we write some WebKitWebExtension for
-		 * manipulating the DOM directly.
-		evalscript(c, "document.documentElement.style.overflow = '%s'",
-		    enablescrollbars ? "auto" : "hidden");
-		*/
-		runscript(c);
-		break;
-	}
-	updatetitle(c);
-}
-
-void
-progresschanged(WebKitWebView *v, GParamSpec *ps, Client *c)
-{
-	c->progress = webkit_web_view_get_estimated_load_progress(c->view) *
-	              100;
-	updatetitle(c);
-}
-
-void
-titlechanged(WebKitWebView *view, GParamSpec *ps, Client *c)
-{
-	c->title = webkit_web_view_get_title(c->view);
-	updatetitle(c);
-}
-
-void
-mousetargetchanged(WebKitWebView *v, WebKitHitTestResult *h, guint modifiers,
-    Client *c)
-{
-	WebKitHitTestResultContext hc = webkit_hit_test_result_get_context(h);
-
-	/* Keep the hit test to know where is the pointer on the next click */
-	c->mousepos = h;
-
-	if (hc & OnLink)
-		c->targeturi = webkit_hit_test_result_get_link_uri(h);
-	else if (hc & OnImg)
-		c->targeturi = webkit_hit_test_result_get_image_uri(h);
-	else if (hc & OnMedia)
-		c->targeturi = webkit_hit_test_result_get_media_uri(h);
-	else
-		c->targeturi = NULL;
-
-	c->overtitle = c->targeturi;
-	updatetitle(c);
-}
-
-gboolean
-permissionrequested(WebKitWebView *v, WebKitPermissionRequest *r, Client *c)
-{
-	ParamName param = ParameterLast;
-
-	if (WEBKIT_IS_GEOLOCATION_PERMISSION_REQUEST(r)) {
-		param = Geolocation;
-	} else if (WEBKIT_IS_USER_MEDIA_PERMISSION_REQUEST(r)) {
-		if (webkit_user_media_permission_is_for_audio_device(
-		    WEBKIT_USER_MEDIA_PERMISSION_REQUEST(r)))
-			param = AccessMicrophone;
-		else if (webkit_user_media_permission_is_for_video_device(
-		         WEBKIT_USER_MEDIA_PERMISSION_REQUEST(r)))
-			param = AccessWebcam;
-	} else {
-		return FALSE;
-	}
-
-	if (curconfig[param].val.i)
-		webkit_permission_request_allow(r);
-	else
-		webkit_permission_request_deny(r);
-
-	return TRUE;
-}
-
-gboolean
-decidepolicy(WebKitWebView *v, WebKitPolicyDecision *d,
-    WebKitPolicyDecisionType dt, Client *c)
-{
-	switch (dt) {
-	case WEBKIT_POLICY_DECISION_TYPE_NAVIGATION_ACTION:
-		decidenavigation(d, c);
-		break;
-	case WEBKIT_POLICY_DECISION_TYPE_NEW_WINDOW_ACTION:
-		decidenewwindow(d, c);
-		break;
-	case WEBKIT_POLICY_DECISION_TYPE_RESPONSE:
-		decideresource(d, c);
-		break;
-	default:
-		webkit_policy_decision_ignore(d);
-		break;
-	}
-	return TRUE;
-}
-
-void
-decidenavigation(WebKitPolicyDecision *d, Client *c)
-{
-	WebKitNavigationAction *a =
-	    webkit_navigation_policy_decision_get_navigation_action(
-	    WEBKIT_NAVIGATION_POLICY_DECISION(d));
-
-	switch (webkit_navigation_action_get_navigation_type(a)) {
-	case WEBKIT_NAVIGATION_TYPE_LINK_CLICKED: /* fallthrough */
-	case WEBKIT_NAVIGATION_TYPE_FORM_SUBMITTED: /* fallthrough */
-	case WEBKIT_NAVIGATION_TYPE_BACK_FORWARD: /* fallthrough */
-	case WEBKIT_NAVIGATION_TYPE_RELOAD: /* fallthrough */
-	case WEBKIT_NAVIGATION_TYPE_FORM_RESUBMITTED: /* fallthrough */
-	case WEBKIT_NAVIGATION_TYPE_OTHER: /* fallthrough */
-	default:
-		/* Do not navigate to links with a "_blank" target (popup) */
-		if (webkit_navigation_policy_decision_get_frame_name(
-		    WEBKIT_NAVIGATION_POLICY_DECISION(d))) {
-			webkit_policy_decision_ignore(d);
-		} else {
-			/* Filter out navigation to different domain ? */
-			/* get action→urirequest, copy and load in new window+view
-			 * on Ctrl+Click ? */
-			webkit_policy_decision_use(d);
-		}
-		break;
-	}
-}
-
-void
-decidenewwindow(WebKitPolicyDecision *d, Client *c)
-{
-	Arg arg;
-	WebKitNavigationAction *a =
-	    webkit_navigation_policy_decision_get_navigation_action(
-	    WEBKIT_NAVIGATION_POLICY_DECISION(d));
-
-
-	switch (webkit_navigation_action_get_navigation_type(a)) {
-	case WEBKIT_NAVIGATION_TYPE_LINK_CLICKED: /* fallthrough */
-	case WEBKIT_NAVIGATION_TYPE_FORM_SUBMITTED: /* fallthrough */
-	case WEBKIT_NAVIGATION_TYPE_BACK_FORWARD: /* fallthrough */
-	case WEBKIT_NAVIGATION_TYPE_RELOAD: /* fallthrough */
-	case WEBKIT_NAVIGATION_TYPE_FORM_RESUBMITTED:
-		/* Filter domains here */
-/* If the value of “mouse-button” is not 0, then the navigation was triggered by a mouse event.
- * test for link clicked but no button ? */
-		arg.v = webkit_uri_request_get_uri(
-		        webkit_navigation_action_get_request(a));
-		newwindow(c, &arg, 0);
-		break;
-	case WEBKIT_NAVIGATION_TYPE_OTHER: /* fallthrough */
-	default:
-		break;
-	}
-
-	webkit_policy_decision_ignore(d);
-}
-
-void
-decideresource(WebKitPolicyDecision *d, Client *c)
-{
-	int i, isascii = 1;
-	WebKitResponsePolicyDecision *r = WEBKIT_RESPONSE_POLICY_DECISION(d);
-	WebKitURIResponse *res =
-	    webkit_response_policy_decision_get_response(r);
-	const gchar *uri = webkit_uri_response_get_uri(res);
-
-	if (g_str_has_suffix(uri, "/favicon.ico")) {
-		webkit_policy_decision_ignore(d);
-		return;
-	}
-
-	if (!g_str_has_prefix(uri, "http://")
-	    && !g_str_has_prefix(uri, "https://")
-	    && !g_str_has_prefix(uri, "about:")
-	    && !g_str_has_prefix(uri, "file://")
-	    && !g_str_has_prefix(uri, "data:")
-	    && !g_str_has_prefix(uri, "blob:")
-	    && strlen(uri) > 0) {
-		for (i = 0; i < strlen(uri); i++) {
-			if (!g_ascii_isprint(uri[i])) {
-				isascii = 0;
-				break;
-			}
-		}
-		if (isascii) {
-			handleplumb(c, uri);
-			webkit_policy_decision_ignore(d);
-			return;
-		}
-	}
-
-	if (webkit_response_policy_decision_is_mime_type_supported(r)) {
-		webkit_policy_decision_use(d);
-	} else {
-		webkit_policy_decision_ignore(d);
-		download(c, res);
-	}
-}
-
-void
-insecurecontent(WebKitWebView *v, WebKitInsecureContentEvent e, Client *c)
-{
-	c->insecure = 1;
-}
-
-void
-downloadstarted(WebKitWebContext *wc, WebKitDownload *d, Client *c)
-{
-	g_signal_connect(G_OBJECT(d), "notify::response",
-	                 G_CALLBACK(responsereceived), c);
-}
-
-void
-responsereceived(WebKitDownload *d, GParamSpec *ps, Client *c)
-{
-	download(c, webkit_download_get_response(d));
-	webkit_download_cancel(d);
-}
-
-void
-download(Client *c, WebKitURIResponse *r)
-{
-	Arg a = (Arg)DOWNLOAD(webkit_uri_response_get_uri(r), geturi(c));
-	spawn(c, &a);
-}
-
-void
-webprocessterminated(WebKitWebView *v, WebKitWebProcessTerminationReason r,
-                     Client *c)
-{
-	fprintf(stderr, "web process terminated: %s\n",
-	        r == WEBKIT_WEB_PROCESS_CRASHED ? "crashed" : "no memory");
-	closeview(v, c);
-}
-
-void
-closeview(WebKitWebView *v, Client *c)
-{
-	gtk_widget_destroy(c->win);
-}
-
-void
-destroywin(GtkWidget* w, Client *c)
-{
-	destroyclient(c);
-	if (!clients)
-		gtk_main_quit();
-}
-
-void
-pasteuri(GtkClipboard *clipboard, const char *text, gpointer d)
-{
-	Arg a = {.v = text };
-	if (text)
-		loaduri((Client *) d, &a);
-}
-
-void
-reload(Client *c, const Arg *a)
-{
-	if (a->i)
-		webkit_web_view_reload_bypass_cache(c->view);
-	else
-		webkit_web_view_reload(c->view);
-}
-
-void
-print(Client *c, const Arg *a)
-{
-	webkit_print_operation_run_dialog(webkit_print_operation_new(c->view),
-	                                  GTK_WINDOW(c->win));
-}
-
-void
-showcert(Client *c, const Arg *a)
-{
-	GTlsCertificate *cert = c->failedcert ? c->failedcert : c->cert;
-	GcrCertificate *gcrt;
-	GByteArray *crt;
-	GtkWidget *win;
-	GcrCertificateWidget *wcert;
-
-	if (!cert)
-		return;
-
-	g_object_get(cert, "certificate", &crt, NULL);
-	gcrt = gcr_simple_certificate_new(crt->data, crt->len);
-	g_byte_array_unref(crt);
-
-	win = gtk_window_new(GTK_WINDOW_TOPLEVEL);
-	wcert = gcr_certificate_widget_new(gcrt);
-	g_object_unref(gcrt);
-
-	gtk_container_add(GTK_CONTAINER(win), GTK_WIDGET(wcert));
-	gtk_widget_show_all(win);
-}
-
-void
-clipboard(Client *c, const Arg *a)
-{
-	if (a->i) { /* load clipboard uri */
-		gtk_clipboard_request_text(gtk_clipboard_get(
-		                           GDK_SELECTION_PRIMARY),
-		                           pasteuri, c);
-	} else { /* copy uri */
-		gtk_clipboard_set_text(gtk_clipboard_get(
-		                       GDK_SELECTION_PRIMARY), c->targeturi
-		                       ? c->targeturi : geturi(c), -1);
-	}
-}
-
-void
-zoom(Client *c, const Arg *a)
-{
-	if (a->i > 0)
-		webkit_web_view_set_zoom_level(c->view,
-		                               curconfig[ZoomLevel].val.f + 0.1);
-	else if (a->i < 0)
-		webkit_web_view_set_zoom_level(c->view,
-		                               curconfig[ZoomLevel].val.f - 0.1);
-	else
-		webkit_web_view_set_zoom_level(c->view, 1.0);
-
-	curconfig[ZoomLevel].val.f = webkit_web_view_get_zoom_level(c->view);
+	return 0;
 }
 
 static void
-msgext(Client *c, char type, const Arg *a)
+addsource(cef_base_ref_counted_t *base)
 {
-	static char msg[MSGBUFSZ];
-	int ret;
+	g_atomic_int_inc(&((Source *)base)->refs);
+}
 
-	if ((ret = snprintf(msg, sizeof(msg), "%c%c%c%c",
-	                    4, c->pageid, type, a->i))
-	    >= sizeof(msg)) {
-		fprintf(stderr, "surf: message too long: %d\n", ret);
+static int
+dropsource(cef_base_ref_counted_t *base)
+{
+	Source *s;
+
+	s = (Source *)base;
+	if (!g_atomic_int_dec_and_test(&s->refs))
+		return 0;
+	if (s->callback)
+		s->callback("", s->data);
+	g_free(s);
+	return 1;
+}
+
+static int
+one(cef_base_ref_counted_t *base)
+{
+	return 0;
+}
+
+static int
+alive(cef_base_ref_counted_t *base)
+{
+	return 1;
+}
+
+static cef_string_t
+utf16(const char *text)
+{
+	cef_string_t s = { 0 };
+
+	cef_string_utf8_to_utf16(text, strlen(text), &s);
+	return s;
+}
+
+static char *
+utf8(const cef_string_t *s)
+{
+	cef_string_utf8_t t = { 0 };
+	char *result;
+
+	if (!s || !s->length || !cef_string_utf16_to_utf8(s->str,
+	    s->length, &t))
+		return g_strdup("");
+	result = g_strndup(t.str, t.length);
+	cef_string_utf8_clear(&t);
+	return result;
+}
+
+static void
+received(cef_string_visitor_t *v, const cef_string_t *text)
+{
+	Source *s;
+	char *html;
+
+	s = (Source *)v;
+	html = utf8(text);
+	s->callback(html, s->data);
+	s->callback = NULL;
+	g_free(html);
+}
+
+void
+source(void (*callback)(const char *, void *), void *data)
+{
+	cef_frame_t *frame;
+	Source *s;
+
+	frame = cur->browser->get_main_frame(cur->browser);
+	if (!frame) {
+		callback("", data);
 		return;
 	}
+	s = g_new0(Source, 1);
+	s->visitor.base = (cef_base_ref_counted_t)BASE(cef_string_visitor_t);
+	s->visitor.base.add_ref = addsource;
+	s->visitor.base.release = dropsource;
+	s->visitor.visit = received;
+	s->refs = 1;
+	s->callback = callback;
+	s->data = data;
+	frame->get_source(frame, &s->visitor);
 
-	if (pipeout[1] && write(pipeout[1], msg, sizeof(msg)) < 0)
-		fprintf(stderr, "surf: error sending: %.*s\n", ret-2, msg+2);
+	DROP(frame);
 }
 
 void
-scrollv(Client *c, const Arg *a)
+script(const char *js)
 {
-	msgext(c, 'v', a);
+	cef_string_t code;
+	cef_frame_t *frame;
+
+	if (!cur || !(frame = cur->browser->get_main_frame(cur->browser)))
+		return;
+	code = utf16(js);
+	frame->execute_java_script(frame, &code, NULL, 1);
+	cef_string_clear(&code);
+	DROP(frame);
+}
+
+static void
+load(const char *text, int tab)
+{
+	cef_string_t addr;
+	cef_frame_t *frame;
+	char *url;
+
+	url = resolve(text);
+	if (tab || !cur) {
+		newtab(url);
+	} else if ((frame = cur->browser->get_main_frame(cur->browser))) {
+		addr = utf16(url);
+		frame->load_url(frame, &addr);
+		cef_string_clear(&addr);
+		DROP(frame);
+	}
+	g_free(url);
+}
+
+static Tab *
+lookup(cef_browser_t *browser)
+{
+	GList *p;
+	Tab *t;
+
+	for (p = pages; p; p = p->next) {
+		t = p->data;
+		if (browser->get_identifier(browser) ==
+		    t->browser->get_identifier(t->browser))
+			return t;
+	}
+	return NULL;
+}
+
+static void
+refresh(void)
+{
+	GString *s;
+	GList *p;
+	Tab *t;
+	char *title;
+
+	if (!cur)
+		return;
+	title = g_strdup_printf("%s - surf", *cur->title ? cur->title : cur->url);
+	gtk_window_set_title(GTK_WINDOW(win), title);
+	g_free(title);
+	XChangeProperty(display, xid, uri, XA_STRING, 8, PropModeReplace,
+	    (unsigned char *)cur->url, strlen(cur->url));
+	if (!timeout) {
+		gtk_label_set_text(GTK_LABEL(status), insert ? "INSERT" : cur->url);
+		gtk_widget_set_visible(status, (showstatus || insert) &&
+		    !gtk_widget_get_visible(entry));
+	}
+	if (!showtabs)
+		return;
+	s = g_string_new(NULL);
+	for (p = pages; p; p = p->next) {
+		t = p->data;
+		g_string_append_printf(s, "%s%s%s    ", t == cur ? "[" : "",
+		    *t->title ? t->title : t->url, t == cur ? "]" : "");
+	}
+	gtk_label_set_text(GTK_LABEL(tabs), s->str);
+	g_string_free(s, TRUE);
+}
+
+static gboolean
+dismiss(void *data)
+{
+	timeout = 0;
+	refresh();
+	return G_SOURCE_REMOVE;
 }
 
 void
-scrollh(Client *c, const Arg *a)
+message(const char *text)
 {
-	msgext(c, 'h', a);
+	if (timeout)
+		g_source_remove(timeout);
+	gtk_label_set_text(GTK_LABEL(status), text);
+	gtk_widget_show(status);
+	timeout = g_timeout_add(2700, dismiss, NULL);
 }
 
-void
-navigate(Client *c, const Arg *a)
+static void
+address(cef_display_handler_t *self, cef_browser_t *browser,
+    cef_frame_t *frame, const cef_string_t *url)
 {
-	if (a->i < 0)
-		webkit_web_view_go_back(c->view);
-	else if (a->i > 0)
-		webkit_web_view_go_forward(c->view);
+	Tab *t;
+
+	t = frame->is_main(frame) ? lookup(browser) : NULL;
+	DROP(frame);
+	DROP(browser);
+	if (!t)
+		return;
+	g_free(t->url);
+	t->url = utf8(url);
+	if (t == cur) {
+		insert = hinting = 0;
+		chord[0] = 0;
+	}
+	refresh();
 }
 
-void
-stop(Client *c, const Arg *a)
+static void
+titlechanged(cef_display_handler_t *self, cef_browser_t *browser,
+    const cef_string_t *title)
 {
-	webkit_web_view_stop_loading(c->view);
+	Tab *t;
+
+	t = lookup(browser);
+	DROP(browser);
+	if (!t)
+		return;
+	g_free(t->title);
+	t->title = utf8(title);
+	refresh();
 }
 
-void
-toggle(Client *c, const Arg *a)
+static void
+resize(GtkWidget *view, GtkAllocation *rect, Tab *t)
 {
-	curconfig[a->i].val.i ^= 1;
-	setparameter(c, 1, (ParamName)a->i, &curconfig[a->i].val);
+	if (t->host && !t->closing)
+		XResizeWindow(display, t->host->get_window_handle(t->host),
+		    rect->width, rect->height);
 }
 
-void
-togglefullscreen(Client *c, const Arg *a)
+static void
+focus(void)
 {
-	/* toggling value is handled in winevent() */
-	if (c->fullscreen)
-		gtk_window_unfullscreen(GTK_WINDOW(c->win));
-	else
-		gtk_window_fullscreen(GTK_WINDOW(c->win));
+	if (!cur || cur->closing)
+		return;
+	gtk_widget_grab_focus(cur->view);
+	cur->host->set_focus(cur->host, 1);
 }
 
-void
-togglecookiepolicy(Client *c, const Arg *a)
+static void
+selecttab(Tab *t)
 {
-	++cookiepolicy;
-	cookiepolicy %= strlen(curconfig[CookiePolicies].val.v);
-
-	setparameter(c, 0, CookiePolicies, NULL);
+	if (!t || t->closing)
+		return;
+	if (cur && !cur->closing)
+		cur->host->set_focus(cur->host, 0);
+	cur = t;
+	insert = hinting = 0;
+	gtk_stack_set_visible_child(GTK_STACK(stack), t->view);
+	refresh();
+	focus();
 }
 
-void
-toggleinspector(Client *c, const Arg *a)
+static void
+newtab(const char *url)
 {
-	if (webkit_web_inspector_is_attached(c->inspector))
-		webkit_web_inspector_close(c->inspector);
-	else if (curconfig[Inspector].val.i)
-		webkit_web_inspector_show(c->inspector);
+	cef_browser_settings_t settings = { 0 };
+	cef_window_info_t info = { 0 };
+	cef_string_t addr;
+	Tab *t;
+
+	if (quitting)
+		return;
+	t = g_new0(Tab, 1);
+	t->view = gtk_drawing_area_new();
+	gtk_widget_set_visual(t->view, gtk_widget_get_visual(win));
+	gtk_widget_set_can_focus(t->view, TRUE);
+	gtk_container_add(GTK_CONTAINER(stack), t->view);
+	gtk_widget_show(t->view);
+	gtk_widget_realize(t->view);
+	info.size = sizeof(info);
+	info.runtime_style = CEF_RUNTIME_STYLE_ALLOY;
+	info.parent_window = GDK_WINDOW_XID(gtk_widget_get_window(t->view));
+	info.bounds.width = gtk_widget_get_allocated_width(stack);
+	info.bounds.height = gtk_widget_get_allocated_height(stack);
+	settings.size = sizeof(settings);
+	settings.javascript = nojs ? STATE_DISABLED : STATE_DEFAULT;
+	settings.image_loading = noimages ? STATE_DISABLED : STATE_DEFAULT;
+	addr = utf16(url);
+	XSync(display, False);
+	t->browser = cef_browser_host_create_browser_sync(&info, &client,
+	    &addr, &settings, NULL, NULL);
+	cef_string_clear(&addr);
+	if (!t->browser)
+		errx(1, "cannot create CEF browser");
+	t->host = t->browser->get_host(t->browser);
+	if (initialzoom)
+		t->host->set_zoom_level(t->host, initialzoom);
+	XSync(cef_get_xdisplay(), False);
+	t->url = g_strdup(url);
+	t->title = g_strdup("");
+	pages = g_list_append(pages, t);
+	g_signal_connect(t->view, "size-allocate", G_CALLBACK(resize), t);
+	selecttab(t);
 }
 
-void
-find(Client *c, const Arg *a)
+static void
+closetab(Tab *t)
 {
-	const char *s, *f;
-
-	if (a && a->i) {
-		if (a->i > 0)
-			webkit_find_controller_search_next(c->finder);
-		else
-			webkit_find_controller_search_previous(c->finder);
-	} else {
-		s = getatom(c, AtomFind);
-		f = webkit_find_controller_get_search_text(c->finder);
-
-		if (g_strcmp0(f, s) == 0) /* reset search */
-			webkit_find_controller_search(c->finder, "", findopts,
-			                              G_MAXUINT);
-
-		webkit_find_controller_search(c->finder, s, findopts,
-		                              G_MAXUINT);
-
-		if (strcmp(s, "") == 0)
-			webkit_find_controller_search_finish(c->finder);
+	if (!t->closing) {
+		t->closing = 1;
+		t->host->close_browser(t->host, 1);
 	}
 }
 
-void
-clicknavigate(Client *c, const Arg *a, WebKitHitTestResult *h)
+static void
+closed(cef_life_span_handler_t *self, cef_browser_t *browser)
 {
-	navigate(c, a);
+	GList *p;
+	Tab *t, *next;
+
+	t = lookup(browser);
+	DROP(browser);
+	if (!t)
+		return;
+	p = g_list_find(pages, t);
+	next = p->next ? p->next->data : p->prev ? p->prev->data : NULL;
+	pages = g_list_delete_link(pages, p);
+	if (cur == t) {
+		cur = NULL;
+		selecttab(next);
+	}
+	gtk_widget_destroy(t->view);
+	if (t->registration)
+		DROP(t->registration);
+	DROP(t->host);
+	DROP(t->browser);
+	g_free(lastclosed);
+	lastclosed = t->url;
+	g_free(t->title);
+	g_free(t);
+	if (!pages)
+		cef_quit_message_loop();
+}
+
+static void
+cycle(int forward)
+{
+	GList *p;
+
+	p = g_list_find(pages, cur);
+	p = forward ? p->next : p->prev;
+	if (!p)
+		p = forward ? pages : g_list_last(pages);
+	selecttab(p->data);
+}
+
+static void
+find(const char *text, int forward, int next)
+{
+	cef_string_t term;
+
+	if (!text || !*text) {
+		cur->host->stop_finding(cur->host, 1);
+		return;
+	}
+	if (!next) {
+		g_free(lastfind);
+		lastfind = g_strdup(text);
+		findforward = forward;
+	}
+	term = utf16(text);
+	cur->host->find(cur->host, &term, forward, 0, next);
+	cef_string_clear(&term);
+}
+
+static int quick;
+static char *prefix;
+
+static void
+offer(const char *name, const char *url)
+{
+	char *line;
+
+	if (nchoices >= (int)G_N_ELEMENTS(rows))
+		return;
+	line = g_strdup_printf("%-20s   %s", name, url);
+	gtk_label_set_text(GTK_LABEL(rows[nchoices]), line);
+	gtk_widget_show(rows[nchoices]);
+	g_free(line);
+	choices[nchoices++] = g_strconcat(prefix, quick ? name : url, NULL);
+}
+
+/* Keep the DistroTube history format and limit menu reads to the tail. */
+static void
+history(const Tab *t)
+{
+	GDateTime *now;
+	char *date, *title;
+	FILE *fp;
+
+	if (!(fp = fopen(historyfile, "a")))
+		return;
+	now = g_date_time_new_now_local();
+	date = g_date_time_format(now, "%F %T");
+	title = g_strdup(t->title);
+	g_strdelimit(title, "\r\n\t", ' ');
+	fprintf(fp, "%s %s %s\n", date, t->url, title);
+	fclose(fp);
+	g_free(date);
+	g_free(title);
+	g_date_time_unref(now);
+}
+
+static void
+recent(const char *filter)
+{
+	FILE *fp;
+	char *buf, **lines, *title, *url;
+	size_t n;
+	int i, j;
+
+	if (nchoices == (int)G_N_ELEMENTS(rows) ||
+	    !(fp = fopen(historyfile, "r")))
+		return;
+	if (fseek(fp, -65536L, SEEK_END) < 0)
+		rewind(fp);
+	buf = g_malloc(65537);
+	n = fread(buf, 1, 65536, fp);
+	fclose(fp);
+	buf[n] = '\0';
+	lines = g_strsplit(buf, "\n", -1);
+	for (i = (int)g_strv_length(lines) - 1; i >= 0 &&
+	    nchoices < (int)G_N_ELEMENTS(rows); i--) {
+		if (strlen(lines[i]) < 21 || lines[i][19] != ' ' ||
+		    !g_utf8_validate(lines[i], -1, NULL))
+			continue;
+		url = lines[i] + 20;
+		if (!g_str_has_prefix(url, "https://") &&
+		    !g_str_has_prefix(url, "http://"))
+			continue;
+		if (*filter && !g_str_match_string(filter, url, TRUE))
+			continue;
+		title = strchr(url, ' ');
+		if (title)
+			*title++ = '\0';
+		for (j = 0; j < nchoices; j++)
+			if (!strcmp(choices[j] + strlen(prefix), url))
+				break;
+		if (j == nchoices)
+			offer(title && *title ? title : url, url);
+	}
+	g_strfreev(lines);
+	g_free(buf);
+}
+
+static void
+changed(GtkEntry *e, void *data)
+{
+	const char *s, *arg;
+	int i;
+
+	if (cycling)
+		return;
+	for (i = 0; i < nchoices; i++) {
+		g_free(choices[i]);
+		gtk_widget_hide(rows[i]);
+		gtk_widget_set_name(rows[i], "row");
+	}
+	nchoices = 0;
+	selected = -1;
+	s = gtk_entry_get_text(e);
+	quick = g_str_has_prefix(s, ":quickmark-load ") ||
+	    g_str_has_prefix(s, ":quickmark-del ");
+	if (quick || g_str_has_prefix(s, ":open ")) {
+		arg = strchr(s, ' ') + 1;
+		if (g_str_has_prefix(arg, "-t "))
+			arg += 3;
+		prefix = g_strndup(s, arg - s);
+		marklist(arg, offer);
+		if (!quick) {
+			bookmarklist(arg, offer);
+			recent(arg);
+		}
+		g_free(prefix);
+	} else if ((*s == '/' || *s == '?') && cur) {
+		find(s + 1, *s == '/', 0);
+	}
+	gtk_widget_set_visible(menu, nchoices > 0);
+}
+
+static int
+setfocus(cef_focus_handler_t *self, cef_browser_t *browser,
+    cef_focus_source_t reason)
+{
+	int deny;
+
+	deny = gtk_widget_get_visible(entry) || (cur && lookup(browser) != cur);
+	DROP(browser);
+	return deny;
+}
+
+static gboolean
+forwardkey(GtkWidget *widget, GdkEventKey *event, void *data)
+{
+	gtk_widget_event(entry, (GdkEvent *)event);
+	return TRUE;
+}
+
+static gboolean
+entryfocus(void *data)
+{
+	if (cur && gtk_widget_get_visible(entry)) {
+		gtk_widget_grab_focus(entry);
+		gdk_window_ensure_native(gtk_widget_get_window(bar));
+		gtk_editable_set_position(GTK_EDITABLE(entry), -1);
+		XSetInputFocus(display, GDK_WINDOW_XID(gtk_widget_get_window(bar)),
+		    RevertToParent, CurrentTime);
+		XFlush(display);
+	}
+	return G_SOURCE_REMOVE;
+}
+
+static void
+prompt(const char *text)
+{
+	char *line;
+
+	if (timeout) {
+		g_source_remove(timeout);
+		timeout = 0;
+	}
+	cur->host->set_focus(cur->host, 0);
+	gtk_widget_hide(status);
+	gtk_widget_show_all(bar);
+	gtk_widget_grab_focus(entry);
+	g_idle_add(entryfocus, NULL);
+	line = !strcmp(text, ":open-current") ?
+	    g_strconcat(":open ", cur->url, NULL) : g_strdup(text);
+	gtk_entry_set_text(GTK_ENTRY(entry), line);
+	gtk_editable_set_position(GTK_EDITABLE(entry), -1);
+	g_free(line);
+}
+
+static gboolean
+editkey(GtkWidget *widget, GdkEventKey *event, void *data)
+{
+	char *s;
+	int dir, key, i;
+
+	key = event->keyval;
+	if (key == GDK_KEY_Tab || key == GDK_KEY_ISO_Left_Tab ||
+	    key == GDK_KEY_Up || key == GDK_KEY_Down) {
+		if (!nchoices)
+			return TRUE;
+		dir = key == GDK_KEY_Tab || key == GDK_KEY_Down ? 1 : -1;
+		if (selected < 0 && dir < 0)
+			selected = 0;
+		selected = (selected + dir + nchoices) % nchoices;
+		for (i = 0; i < nchoices; i++)
+			gtk_widget_set_name(rows[i], i == selected ? "sel" : "row");
+		cycling = 1;
+		gtk_entry_set_text(GTK_ENTRY(entry), choices[selected]);
+		gtk_editable_set_position(GTK_EDITABLE(entry), -1);
+		cycling = 0;
+		return TRUE;
+	}
+	if (key != GDK_KEY_Escape && key != GDK_KEY_Return &&
+	    key != GDK_KEY_KP_Enter)
+		return FALSE;
+	s = g_strdup(gtk_entry_get_text(GTK_ENTRY(entry)));
+	gtk_widget_hide(bar);
+	gtk_widget_hide(entry);
+	gtk_widget_hide(menu);
+	focus();
+	refresh();
+	if (key == GDK_KEY_Escape) {
+		if (*s == '/' || *s == '?')
+			find(NULL, 0, 0);
+	} else if (*s == ':') {
+		command(s + 1);
+	} else if (*s == '/' || *s == '?') {
+		find(s + 1, *s == '/', 0);
+	} else if (*s) {
+		load(s, 0);
+	}
+	g_free(s);
+	return TRUE;
+}
+
+static void
+session(int save)
+{
+	GString *buf;
+	GList *p;
+	Tab *t;
+	char *file, *data, **lines;
+	int i;
+
+	file = g_build_filename(g_get_user_config_dir(), "surf", "session", NULL);
+	if (save) {
+		buf = g_string_new(NULL);
+		for (p = pages; p; p = p->next) {
+			t = p->data;
+			if (t != cur && !strpbrk(t->url, "\r\n"))
+				g_string_append_printf(buf, "%s\n", t->url);
+		}
+		if (cur && !strpbrk(cur->url, "\r\n"))
+			g_string_append_printf(buf, "%s\n", cur->url);
+		if (!g_file_set_contents_full(file, buf->str, buf->len,
+		    G_FILE_SET_CONTENTS_CONSISTENT, 0600, NULL))
+			message("Cannot save session");
+		g_string_free(buf, TRUE);
+	} else if (g_file_get_contents(file, &data, NULL, NULL)) {
+		lines = g_strsplit(data, "\n", -1);
+		for (i = 0; lines[i]; i++)
+			if (*lines[i])
+				load(lines[i], 1);
+		g_strfreev(lines);
+		g_free(data);
+	}
+	g_free(file);
+}
+
+static void
+closeall(void)
+{
+	GList *p;
+
+	if (quitting)
+		return;
+	quitting = 1;
+	session(1);
+	for (p = pages; p; p = p->next)
+		closetab(p->data);
+}
+
+static void
+toggle(int js)
+{
+	cef_request_context_t *ctx;
+	cef_string_t url;
+	cef_content_setting_types_t type;
+	int block;
+
+	ctx = cur->host->get_request_context(cur->host);
+	type = js ? CEF_CONTENT_SETTING_TYPE_JAVASCRIPT :
+	    CEF_CONTENT_SETTING_TYPE_IMAGES;
+	url = utf16(cur->url);
+	block = ctx->get_content_setting(ctx, &url, &url, type) !=
+	    CEF_CONTENT_SETTING_VALUE_BLOCK;
+	ctx->set_content_setting(ctx, &url, &url, type, block ?
+	    CEF_CONTENT_SETTING_VALUE_BLOCK : CEF_CONTENT_SETTING_VALUE_ALLOW);
+	cef_string_clear(&url);
+	DROP(&ctx->base);
+	cur->browser->reload(cur->browser);
+}
+
+static void
+darkmode(void)
+{
+	cef_dictionary_value_t *args;
+	cef_string_t method, key;
+
+	method = utf16("Emulation.setAutoDarkModeOverride");
+	key = utf16("enabled");
+	args = cef_dictionary_value_create();
+	cur->dark = !cur->dark;
+	args->set_bool(args, &key, cur->dark);
+	cur->host->execute_dev_tools_method(cur->host, 0, &method, args);
+
+	cef_string_clear(&method);
+	cef_string_clear(&key);
+}
+
+static void
+pasted(GtkClipboard *cb, const char *text, void *data)
+{
+	if (text && cur)
+		load(text, 0);
 }
 
 void
-clicknewwindow(Client *c, const Arg *a, WebKitHitTestResult *h)
+command(const char *text)
 {
-	Arg arg;
+	static const Key scroll[] = {
+		{ "up", "scrollBy(0,-innerHeight/10)" },
+		{ "down", "scrollBy(0,innerHeight/10)" },
+		{ "left", "scrollBy(-innerWidth/10,0)" },
+		{ "right", "scrollBy(innerWidth/10,0)" },
+		{ "pageup", "scrollBy(0,-innerHeight/2)" },
+		{ "pagedown", "scrollBy(0,innerHeight/2)" },
+		{ "top", "scrollTo(0,0)" },
+		{ "bottom", "scrollTo(0,document.body.scrollHeight)" }
+	};
+	cef_browser_host_t *h;
+	cef_browser_t *b;
+	cef_window_info_t info = { 0 };
+	cef_browser_settings_t settings = { 0 };
+	const char *arg;
+	char *cmd, *s;
+	double zoom;
+	size_t i;
+	int tab;
 
-	arg.v = webkit_hit_test_result_get_link_uri(h);
-	newwindow(c, &arg, a->i);
+	if (!cur || cur->closing || !*text)
+		return;
+	if (strchr(":/?", *text)) {
+		prompt(text);
+		return;
+	}
+	for (i = 0; i < G_N_ELEMENTS(scroll); i++)
+		if (!strcmp(text, scroll[i].key)) {
+			script(scroll[i].cmd);
+			return;
+		}
+	b = cur->browser;
+	h = cur->host;
+	cmd = g_strndup(text, strcspn(text, " "));
+	arg = text + strlen(cmd);
+	arg += strspn(arg, " ");
+	tab = !strcmp(arg, "-t") || g_str_has_prefix(arg, "-t ");
+#define IS(x) (!strcmp(cmd, x))
+	if (IS("open") || IS("o") || IS("tabnew")) {
+		load(tab ? arg + 2 : arg, tab || IS("tabnew"));
+	} else if (IS("quickmark-load") || IS("go")) {
+		s = markget(tab && arg[2] ? arg + 3 : arg);
+		if (s)
+			load(s, tab);
+		else
+			message("Quickmark not found");
+		g_free(s);
+	} else if (IS("quickmark-save") || IS("quickmark-del")) {
+		if (markset(arg, IS("quickmark-del") ? NULL : cur->url))
+			message(IS("quickmark-del") ? "Quickmark removed" :
+			    "Quickmark saved");
+		else
+			message("Cannot update quickmark");
+	} else if (IS("bookmark-add")) {
+		message(bookmark(cur->url) ? "Bookmark saved" : "Cannot bookmark");
+	} else if (IS("ext") || IS("extensions")) {
+		s = extcmd(arg);
+		message(s);
+		g_free(s);
+	} else if (IS("back")) {
+		b->go_back(b);
+	} else if (IS("forward")) {
+		b->go_forward(b);
+	} else if (IS("reload")) {
+		b->reload(b);
+	} else if (IS("reload!")) {
+		b->reload_ignore_cache(b);
+	} else if (IS("stop")) {
+		b->stop_load(b);
+	} else if (IS("tab-next") || IS("tab-prev")) {
+		cycle(IS("tab-next"));
+	} else if (IS("tab-close")) {
+		if (pages->next)
+			closetab(cur);
+		else
+			closeall();
+	} else if (IS("undo") && lastclosed) {
+		load(lastclosed, 1);
+	} else if (IS("insert")) {
+		insert = 1;
+		refresh();
+	} else if (IS("prev") || IS("next")) {
+		find(lastfind, IS("next") ? findforward : !findforward, 1);
+	} else if (IS("zoom-in") || IS("zoom-out") || IS("zoom-reset")) {
+		zoom = h->get_zoom_level(h);
+		h->set_zoom_level(h, IS("zoom-reset") ? 0 :
+		    zoom + (IS("zoom-in") ? 1 : -1));
+	} else if (IS("yank")) {
+		gtk_clipboard_set_text(gtk_clipboard_get(GDK_SELECTION_CLIPBOARD),
+		    cur->url, -1);
+		message("URL copied");
+	} else if (IS("paste")) {
+		gtk_clipboard_request_text(gtk_clipboard_get(GDK_SELECTION_CLIPBOARD),
+		    pasted, NULL);
+	} else if (IS("print")) {
+		h->print(h);
+	} else if (IS("style-toggle")) {
+		styles = !styles;
+		b->reload(b);
+	} else if (IS("inspector") && inspector) {
+		info.size = sizeof(info);
+		settings.size = sizeof(settings);
+		h->show_dev_tools(h, &info, NULL, &settings, NULL);
+	} else if (IS("darkmode")) {
+		darkmode();
+	} else if (IS("js") || IS("images")) {
+		toggle(IS("js"));
+	} else if (IS("status-toggle") || IS("tabs-toggle") || IS("bars-toggle")) {
+		if (!IS("tabs-toggle"))
+			showstatus = !showstatus;
+		if (!IS("status-toggle"))
+			showtabs = !showtabs;
+		gtk_widget_set_visible(tabs, showtabs);
+		refresh();
+	} else if (IS("q") || IS("quit") || IS("wq")) {
+		closeall();
+	} else if (IS("w") || IS("session-save") || IS("session-load")) {
+		session(!IS("session-load"));
+	} else if (IS("hint") || IS("hint-download") || IS("hint-image") ||
+	    IS("hint-zotero")) {
+		hint(cmd, 0);
+	} else if (!action(text, cur->url, cur->title)) {
+		message("Unknown command");
+	}
+#undef IS
+	g_free(cmd);
 }
 
-void
-clickexternplayer(Client *c, const Arg *a, WebKitHitTestResult *h)
+static int
+keyevent(cef_keyboard_handler_t *self, cef_browser_t *browser,
+    const cef_key_event_t *ev, cef_event_handle_t event, int *shortcut)
 {
-	Arg arg;
+	const char *cmd;
+	KeySym key;
+	size_t len;
+	int ctrl, shift;
 
-	arg = (Arg)VIDEOPLAY(webkit_hit_test_result_get_media_uri(h));
-	spawn(c, &arg);
+	DROP(browser);
+	if (gtk_widget_get_visible(entry))
+		return 1;
+	if (!cur || kiosk || ev->type != KEYEVENT_RAWKEYDOWN)
+		return 0;
+	ctrl = !!(ev->modifiers & EVENTFLAG_CONTROL_DOWN);
+	shift = !!(ev->modifiers & EVENTFLAG_SHIFT_DOWN);
+	key = XkbKeycodeToKeysym(display, ev->native_key_code, 0, shift);
+	if (ctrl && (key == XK_c) && !ev->focus_on_editable_field) {
+		command("stop");
+		return 1;
+	}
+	if (key == XK_Escape) {
+		chord[0] = insert = 0;
+		if (hinting)
+			hint(NULL, 27);
+		else {
+			script("document.activeElement?.blur()");
+			find(NULL, 0, 0);
+			cur->browser->stop_load(cur->browser);
+		}
+		refresh();
+		return 1;
+	}
+	if (ctrl && key == XK_Return) {
+		prompt(":open ");
+		return 1;
+	}
+	if (key == XK_F11) {
+		if (gdk_window_get_state(gtk_widget_get_window(win)) &
+		    GDK_WINDOW_STATE_FULLSCREEN)
+			gtk_window_unfullscreen(GTK_WINDOW(win));
+		else
+			gtk_window_fullscreen(GTK_WINDOW(win));
+		return 1;
+	}
+	if (key < 32 || key > 126 ||
+	    (ev->modifiers & (EVENTFLAG_ALT_DOWN | EVENTFLAG_COMMAND_DOWN)))
+		return 0;
+	if (hinting) {
+		hint(NULL, key);
+		return 1;
+	}
+	if ((insert || ev->focus_on_editable_field) && !ctrl)
+		return 0;
+	if (ctrl && ev->focus_on_editable_field && strchr("acvxzy", key))
+		return 0;
+	len = ctrl ? 0 : strlen(chord);
+	if (len >= sizeof(chord) - 1)
+		len = 0;
+	chord[len++] = key;
+	chord[len] = '\0';
+	cmd = binding(chord, ctrl);
+	if (!cmd || *cmd)
+		chord[0] = '\0';
+	if (cmd && *cmd)
+		command(cmd);
+	return cmd != NULL;
+}
+
+enum { CLICK = 1, IMAGE, DOWNLOAD, ZOTERO };
+
+static void
+hintresult(cef_dev_tools_message_observer_t *self, cef_browser_t *browser,
+    int id, int ok, const void *data, size_t size)
+{
+	cef_dictionary_value_t *root, *result;
+	cef_string_userfree_t value;
+	cef_string_t key;
+	cef_value_t *json;
+	GSubprocess *proc;
+	char *url, *escaped, *target;
+	Tab *t;
+
+	t = lookup(browser);
+	DROP(browser);
+	if (!t || t != cur || !t->pending || id != t->pending)
+		return;
+	t->pending = 0;
+	if (!ok || !data || !(json = cef_parse_json_buffer(data, size,
+	    JSON_PARSER_RFC)))
+		return;
+	root = json->get_dictionary(json);
+	if (!root) {
+		DROP(json);
+		return;
+	}
+	key = utf16("result");
+	result = root->get_dictionary(root, &key);
+	cef_string_clear(&key);
+	if (!result) {
+		DROP(root);
+		DROP(json);
+		return;
+	}
+	key = utf16("value");
+	value = result->get_string(result, &key);
+	cef_string_clear(&key);
+	DROP(result);
+	DROP(root);
+	DROP(json);
+	url = utf8(value);
+	if (value)
+		cef_string_userfree_free(value);
+	if (!g_str_has_prefix(url, "https://") &&
+	    !g_str_has_prefix(url, "http://")) {
+		message("No web link selected");
+	} else if (t->mode == IMAGE) {
+		escaped = g_uri_escape_string(url, NULL, FALSE);
+		target = g_strconcat("https://yandex.com/images/search?"
+		    "rpt=imageview&url=", escaped, NULL);
+		load(target, 1);
+		g_free(target);
+		g_free(escaped);
+	} else if (t->mode == ZOTERO) {
+		action("zotero-link", url, "");
+	} else if (t->mode == DOWNLOAD) {
+		proc = g_subprocess_new(G_SUBPROCESS_FLAGS_NONE, NULL,
+		    "st", "-e", "yt-dlp", "--", url, NULL);
+		if (proc)
+			g_object_unref(proc);
+		else
+			message("Cannot start st and yt-dlp");
+	}
+	g_free(url);
+}
+
+static void
+hint(const char *mode, int key)
+{
+	cef_dictionary_value_t *args;
+	cef_string_t method, name, code;
+	cef_browser_host_t *host;
+	const char *selector;
+	char *js;
+
+	if (mode) {
+		hinting = !strcmp(mode, "hint-image") ? IMAGE :
+		    !strcmp(mode, "hint-zotero") ? ZOTERO :
+		    !strcmp(mode, "hint-download") ? DOWNLOAD : CLICK;
+		selector = hinting == CLICK ? "a[href],button,input,textarea,"
+		    "select,[role=button]" : hinting == IMAGE ? "img" : "a[href]";
+		js = g_strdup_printf("(()=>{let n=0;window.surfHints=[];"
+		    "for(const a of document.querySelectorAll('%s')){"
+		    "let r=a.getBoundingClientRect();if(!r.width||!r.height||"
+		    "r.top<0||r.top>=innerHeight||r.left<0||r.left>=innerWidth)"
+		    "continue;let e=document.createElement('span');"
+		    "e.style.cssText='position:fixed;z-index:2147483647;"
+		    "background:#ffedb9;color:#191918;border:1px solid #825b06;"
+		    "font:bold 13px monospace;padding:1px 3px;pointer-events:none;"
+		    "left:'+r.left+'px;top:'+r.top+'px';"
+		    "e.textContent=String.fromCharCode(97+n++);"
+		    "document.documentElement.append(e);surfHints.push([a,e]);"
+		    "if(n===26)break}})()", selector);
+		script(js);
+		g_free(js);
+		return;
+	}
+	js = g_strdup_printf("(()=>{let h=window.surfHints||[];"
+	    "h.forEach(p=>p[1].remove());let a=h[%d]?.[0];"
+	    "delete window.surfHints;if(!a)return '';"
+	    "%s})()", key - 'a', hinting == CLICK ?
+	    "a.focus();a.click()" : "return a.currentSrc||a.href||''");
+	if (hinting == CLICK || key == 27) {
+		script(js);
+	} else {
+		host = cur->host;
+		if (!cur->registration)
+			cur->registration = host->add_dev_tools_message_observer(
+			    host, &observer);
+		method = utf16("Runtime.evaluate");
+		name = utf16("expression");
+		code = utf16(js);
+		args = cef_dictionary_value_create();
+		args->set_string(args, &name, &code);
+		cur->mode = hinting;
+		cur->pending = host->execute_dev_tools_method(host, 0,
+		    &method, args);
+		cef_string_clear(&code);
+		cef_string_clear(&name);
+		cef_string_clear(&method);
+	}
+	g_free(js);
+	hinting = 0;
+}
+
+static int
+download(cef_download_handler_t *self, cef_browser_t *browser,
+    cef_download_item_t *item, const cef_string_t *filename,
+    cef_before_download_callback_t *cb)
+{
+	cef_string_t dest;
+	char *name, *base, *path;
+
+	DROP(browser);
+	DROP(item);
+	name = utf8(filename);
+	base = g_path_get_basename(name);
+	path = g_build_filename(g_get_home_dir(), "dl", base, NULL);
+	dest = utf16(path);
+	cb->cont(cb, &dest, !*name || g_file_test(path, G_FILE_TEST_EXISTS) ||
+	    g_file_test(path, G_FILE_TEST_IS_SYMLINK));
+	DROP(cb);
+	cef_string_clear(&dest);
+	g_free(path);
+	g_free(base);
+	g_free(name);
+	return 1;
+}
+
+static gboolean
+opentab(void *data)
+{
+	newtab(data);
+	return G_SOURCE_REMOVE;
+}
+
+static int
+popup(cef_life_span_handler_t *self, cef_browser_t *b, cef_frame_t *f,
+    int id, const cef_string_t *url, const cef_string_t *name,
+    cef_window_open_disposition_t disposition, int gesture,
+    const cef_popup_features_t *features, cef_window_info_t *info,
+    cef_client_t **cl, cef_browser_settings_t *settings,
+    cef_dictionary_value_t **extra, int *nojsaccess)
+{
+	DROP(b);
+	DROP(f);
+	if (gesture && url && url->length)
+		g_idle_add_full(G_PRIORITY_DEFAULT_IDLE, opentab, utf8(url), g_free);
+	return 1;
+}
+
+static GdkFilterReturn
+property(GdkXEvent *ev, GdkEvent *event, void *data)
+{
+	XEvent *x = ev;
+	Atom atom, type;
+	unsigned long n, left;
+	unsigned char *s = NULL;
+	int fmt;
+
+	if (!cur || x->type != PropertyNotify ||
+	    x->xproperty.state != PropertyNewValue)
+		return GDK_FILTER_CONTINUE;
+	atom = x->xproperty.atom;
+	if (atom != go && atom != searchprop)
+		return GDK_FILTER_CONTINUE;
+	if (XGetWindowProperty(display, xid, atom, 0, 16384, True,
+	    AnyPropertyType, &type, &fmt, &n, &left, &s) == Success &&
+	    s && !left && fmt == 8 && g_utf8_validate((char *)s, n, NULL)) {
+		if (atom == go)
+			load((char *)s, 0);
+		else
+			find((char *)s, 1, 0);
+	}
+	if (s)
+		XFree(s);
+	return GDK_FILTER_CONTINUE;
+}
+
+static gboolean
+deleted(GtkWidget *w, GdkEvent *event, void *data)
+{
+	closeall();
+	return TRUE;
+}
+
+static GtkWidget *
+label(GtkWidget *box)
+{
+	GtkWidget *w;
+
+	w = gtk_label_new(NULL);
+	gtk_label_set_xalign(GTK_LABEL(w), 0);
+	gtk_label_set_ellipsize(GTK_LABEL(w), PANGO_ELLIPSIZE_END);
+	gtk_label_set_single_line_mode(GTK_LABEL(w), TRUE);
+	gtk_box_pack_start(GTK_BOX(box), w, FALSE, FALSE, 0);
+	return w;
+}
+
+static void
+window(Window embed)
+{
+	GtkCssProvider *css;
+	GdkWindow *w;
+	GtkWidget *box;
+	size_t i;
+
+	win = embed ? gtk_plug_new(embed) : gtk_window_new(GTK_WINDOW_TOPLEVEL);
+	gtk_window_set_default_size(GTK_WINDOW(win), 800, 600);
+	display = GDK_DISPLAY_XDISPLAY(gdk_display_get_default());
+	gtk_widget_set_visual(win, gdk_x11_screen_lookup_visual(
+	    gtk_widget_get_screen(win), XVisualIDFromVisual(
+	    DefaultVisual(display, DefaultScreen(display)))));
+	g_signal_connect(win, "delete-event", G_CALLBACK(deleted), NULL);
+	box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+	gtk_container_add(GTK_CONTAINER(win), box);
+	stack = gtk_stack_new();
+	gtk_box_pack_start(GTK_BOX(box), stack, TRUE, TRUE, 0);
+	tabs = label(box);
+	status = label(box);
+	menu = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+	gtk_box_pack_start(GTK_BOX(box), menu, FALSE, FALSE, 0);
+	for (i = 0; i < G_N_ELEMENTS(rows); i++)
+		rows[i] = label(menu);
+	bar = gtk_event_box_new();
+	gtk_widget_add_events(bar, GDK_KEY_PRESS_MASK | GDK_KEY_RELEASE_MASK);
+	g_signal_connect(bar, "key-press-event", G_CALLBACK(forwardkey), NULL);
+	gtk_box_pack_start(GTK_BOX(box), bar, FALSE, FALSE, 0);
+	entry = gtk_entry_new();
+	gtk_container_add(GTK_CONTAINER(bar), entry);
+	g_signal_connect(entry, "key-press-event", G_CALLBACK(editkey), NULL);
+	g_signal_connect(entry, "changed", G_CALLBACK(changed), NULL);
+	css = gtk_css_provider_new();
+	gtk_css_provider_load_from_data(css,
+	    "label, entry { font: 14px monospace; padding: 4px 9px; "
+	    "color: @theme_text_color; background: @theme_base_color; "
+	    "border-radius: 0; border: none; box-shadow: none; min-height: 20px; }"
+	    "#sel { background: @theme_selected_bg_color; "
+	    "color: @theme_selected_fg_color; }"
+	    "entry { border-top: 1px solid @borders; }", -1, NULL);
+	gtk_style_context_add_provider_for_screen(gtk_widget_get_screen(win),
+	    GTK_STYLE_PROVIDER(css), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+	g_object_unref(css);
+	gtk_widget_show(stack);
+	gtk_widget_show(box);
+	gtk_widget_show(win);
+	w = gtk_widget_get_window(win);
+	xid = GDK_WINDOW_XID(w);
+	display = GDK_WINDOW_XDISPLAY(w);
+	uri = XInternAtom(display, "_SURF_URI", False);
+	go = XInternAtom(display, "_SURF_GO", False);
+	searchprop = XInternAtom(display, "_SURF_FIND", False);
+	gdk_window_set_events(w, gdk_window_get_events(w) | GDK_PROPERTY_CHANGE_MASK);
+	gdk_window_add_filter(w, property, NULL);
+}
+
+/* The block list is immutable while Chromium's IO thread is running. */
+static void
+blocklist(void)
+{
+	char *file, *buf, **hosts, **p;
+
+	file = g_build_filename(g_get_user_config_dir(), "surf", "adblock", NULL);
+	if (g_file_get_contents(file, &buf, NULL, NULL)) {
+		blocked = g_hash_table_new_full(g_str_hash, g_str_equal,
+		    g_free, NULL);
+		hosts = g_strsplit(buf, "\n", -1);
+		for (p = hosts; *p; p++) {
+			g_strstrip(*p);
+			if (**p && **p != '#' && !strpbrk(*p, " \t"))
+				g_hash_table_add(blocked, g_ascii_strdown(*p, -1));
+		}
+		g_strfreev(hosts);
+		g_free(buf);
+	}
+	g_free(file);
+}
+
+static cef_resource_request_handler_t *
+resource(cef_request_handler_t *self, cef_browser_t *browser,
+    cef_frame_t *frame, cef_request_t *request, int navigation,
+    int download, const cef_string_t *initiator, int *disable)
+{
+	cef_string_userfree_t value;
+	const char *host;
+	GUri *parsed;
+	char *url;
+
+	if (browser)
+		DROP(browser);
+	if (frame)
+		DROP(frame);
+	value = request->get_url(request);
+	DROP(request);
+	url = utf8(value);
+	cef_string_userfree_free(value);
+	parsed = g_uri_parse(url, G_URI_FLAGS_ENCODED, NULL);
+	g_free(url);
+	if (!parsed)
+		return NULL;
+	host = g_uri_get_host(parsed);
+	while (host && *host) {
+		if (g_hash_table_contains(blocked, host)) {
+			*disable = 1;
+			break;
+		}
+		host = strchr(host, '.');
+		if (host)
+			host++;
+	}
+	g_uri_unref(parsed);
+	return NULL;
+}
+
+static void
+inject(cef_frame_t *frame, const char *path, int css)
+{
+	cef_string_t code;
+	char *data, *escaped, *js;
+
+	if (!g_file_get_contents(path, &data, NULL, NULL))
+		return;
+	if (css) {
+		escaped = g_uri_escape_string(data, NULL, FALSE);
+		js = g_strdup_printf("(()=>{let s=new CSSStyleSheet();"
+		    "s.replaceSync(decodeURIComponent('%s'));"
+		    "document.adoptedStyleSheets=[...document.adoptedStyleSheets,"
+		    "s]})()", escaped);
+		g_free(escaped);
+		g_free(data);
+		data = js;
+	}
+	if (*data) {
+		code = utf16(data);
+		frame->execute_java_script(frame, &code, NULL, 1);
+		cef_string_clear(&code);
+	}
+	g_free(data);
+}
+
+static void
+loaded(cef_load_handler_t *self, cef_browser_t *browser, cef_frame_t *frame,
+    int statuscode)
+{
+	static const char *sites[] = {
+		"archlinux.org", "arcolinux.info", "arcolinuxforum.com",
+		"suckless.org", "wikipedia.org"
+	};
+	GUri *parsed;
+	const char *host;
+	char *path;
+	size_t i;
+	Tab *t;
+
+	t = lookup(browser);
+	DROP(browser);
+	if (!t || !frame->is_main(frame))
+		goto done;
+	parsed = g_uri_parse(t->url, G_URI_FLAGS_ENCODED, NULL);
+	if (!parsed)
+		goto done;
+	host = g_uri_get_host(parsed);
+	if (host && (!strcmp(g_uri_get_scheme(parsed), "https") ||
+	    !strcmp(g_uri_get_scheme(parsed), "http"))) {
+		if (statuscode >= 200 && statuscode < 400)
+			history(t);
+		inject(frame, scriptfile, 0);
+		if (stylefile && styles)
+			inject(frame, stylefile, 1);
+		for (i = 0; styles && !stylefile && i < G_N_ELEMENTS(sites); i++) {
+			if (!g_str_has_suffix(host, sites[i]))
+				continue;
+			if (strcmp(host, sites[i]) && (strlen(host) <= strlen(sites[i])
+			    || host[strlen(host) - strlen(sites[i]) - 1] != '.'))
+				continue;
+			path = g_strdup_printf("%s/surf/styles/%s.css",
+			    g_get_user_config_dir(), sites[i]);
+			inject(frame, path, 1);
+			g_free(path);
+		}
+		if (!strcmp(host, "youtube.com") ||
+		    g_str_has_suffix(host, ".youtube.com")) {
+			path = g_build_filename(g_get_user_config_dir(),
+			    "qutebrowser", "greasemonkey", "yt-ads.js", NULL);
+			inject(frame, path, 0);
+			g_free(path);
+		}
+	}
+	g_uri_unref(parsed);
+done:
+	DROP(frame);
+}
+
+static void
+switches(cef_app_t *self, const cef_string_t *type, cef_command_line_t *cmd)
+{
+	cef_string_t key, val;
+	char *paths;
+
+	if (type && type->length) {
+		DROP(cmd);
+		return;
+	}
+	if (!diskcache) {
+		key = utf16("disable-http-cache");
+		cmd->append_switch(cmd, &key);
+		cef_string_clear(&key);
+	}
+	if ((paths = extswitch())) {
+		key = utf16("load-extension");
+		val = utf16(paths);
+		cmd->append_switch_with_value(cmd, &key, &val);
+		cef_string_clear(&key);
+		cef_string_clear(&val);
+		g_free(paths);
+	}
+	DROP(cmd);
+}
+
+static int
+relaunch(cef_browser_process_handler_t *self, cef_command_line_t *cmd,
+    const cef_string_t *cwd)
+{
+	cef_string_list_t args;
+	cef_string_t arg = { 0 };
+	char *url;
+	size_t n;
+
+	args = cef_string_list_alloc();
+	cmd->get_arguments(cmd, args);
+	DROP(cmd);
+	n = cef_string_list_size(args);
+	if (n)
+		cef_string_list_value(args, n - 1, &arg);
+	url = utf8(&arg);
+	load(url, 1);
+	gtk_window_present(GTK_WINDOW(win));
+	g_free(url);
+	cef_string_clear(&arg);
+	cef_string_list_free(args);
+	return 1;
+}
+
+static cef_browser_process_handler_t *
+getprocess(cef_app_t *self)
+{
+	return &process;
 }
 
 int
-main(int argc, char *argv[])
+main(int argc, char **argv)
 {
-	Arg arg;
-	Client *c;
+	cef_main_args_t args = { argc, argv };
+	cef_settings_t settings = { 0 };
+	Window embed = 0;
+	const char *hash;
+	char *dir, *end;
+	double zoom;
+	int c, code, printid = 0, full = 0;
 
-	memset(&arg, 0, sizeof(arg));
-
-	/* command line args */
-	ARGBEGIN {
-	case 'a':
-		defconfig[CookiePolicies].val.v = EARGF(usage());
-		defconfig[CookiePolicies].prio = 2;
-		break;
-	case 'b':
-		defconfig[ScrollBars].val.i = 0;
-		defconfig[ScrollBars].prio = 2;
-		break;
-	case 'B':
-		defconfig[ScrollBars].val.i = 1;
-		defconfig[ScrollBars].prio = 2;
-		break;
-	case 'c':
-		cookiefile = EARGF(usage());
-		break;
-	case 'C':
-		stylefile = EARGF(usage());
-		break;
-	case 'd':
-		defconfig[DiskCache].val.i = 0;
-		defconfig[DiskCache].prio = 2;
-		break;
-	case 'D':
-		defconfig[DiskCache].val.i = 1;
-		defconfig[DiskCache].prio = 2;
-		break;
-	case 'e':
-		embed = strtol(EARGF(usage()), NULL, 0);
-		break;
-	case 'f':
-		defconfig[RunInFullscreen].val.i = 0;
-		defconfig[RunInFullscreen].prio = 2;
-		break;
-	case 'F':
-		defconfig[RunInFullscreen].val.i = 1;
-		defconfig[RunInFullscreen].prio = 2;
-		break;
-	case 'g':
-		defconfig[Geolocation].val.i = 0;
-		defconfig[Geolocation].prio = 2;
-		break;
-	case 'G':
-		defconfig[Geolocation].val.i = 1;
-		defconfig[Geolocation].prio = 2;
-		break;
-	case 'i':
-		defconfig[LoadImages].val.i = 0;
-		defconfig[LoadImages].prio = 2;
-		break;
-	case 'I':
-		defconfig[LoadImages].val.i = 1;
-		defconfig[LoadImages].prio = 2;
-		break;
-	case 'k':
-		defconfig[KioskMode].val.i = 0;
-		defconfig[KioskMode].prio = 2;
-		break;
-	case 'K':
-		defconfig[KioskMode].val.i = 1;
-		defconfig[KioskMode].prio = 2;
-		break;
-	case 'm':
-		defconfig[Style].val.i = 0;
-		defconfig[Style].prio = 2;
-		break;
-	case 'M':
-		defconfig[Style].val.i = 1;
-		defconfig[Style].prio = 2;
-		break;
-	case 'n':
-		defconfig[Inspector].val.i = 0;
-		defconfig[Inspector].prio = 2;
-		break;
-	case 'N':
-		defconfig[Inspector].val.i = 1;
-		defconfig[Inspector].prio = 2;
-		break;
-	case 'p':
-		defconfig[Plugins].val.i = 0;
-		defconfig[Plugins].prio = 2;
-		break;
-	case 'P':
-		defconfig[Plugins].val.i = 1;
-		defconfig[Plugins].prio = 2;
-		break;
-	case 'r':
-		scriptfile = EARGF(usage());
-		break;
-	case 's':
-		defconfig[JavaScript].val.i = 0;
-		defconfig[JavaScript].prio = 2;
-		break;
-	case 'S':
-		defconfig[JavaScript].val.i = 1;
-		defconfig[JavaScript].prio = 2;
-		break;
-	case 't':
-		defconfig[StrictTLS].val.i = 0;
-		defconfig[StrictTLS].prio = 2;
-		break;
-	case 'T':
-		defconfig[StrictTLS].val.i = 1;
-		defconfig[StrictTLS].prio = 2;
-		break;
-	case 'u':
-		fulluseragent = EARGF(usage());
-		break;
-	case 'v':
-		die("surf-"VERSION", see LICENSE for © details\n");
-	case 'w':
-		showxid = 1;
-		break;
-	case 'x':
-		defconfig[Certificate].val.i = 0;
-		defconfig[Certificate].prio = 2;
-		break;
-	case 'X':
-		defconfig[Certificate].val.i = 1;
-		defconfig[Certificate].prio = 2;
-		break;
-	case 'z':
-		defconfig[ZoomLevel].val.f = strtof(EARGF(usage()), NULL);
-		defconfig[ZoomLevel].prio = 2;
-		break;
-	default:
-		usage();
-	} ARGEND;
-	if (argc > 0)
-		arg.v = argv[0];
-	else
-		arg.v = "about:blank";
-
-	setup();
-	c = newclient(NULL);
-	showview(NULL, c);
-
-	loaduri(c, &arg);
-	updatetitle(c);
-
-	gtk_main();
-	cleanup();
-
+	hash = cef_api_hash(CEF_API_VERSION, 0);
+	if (!hash || strcmp(hash, CEF_API_HASH_PLATFORM))
+		errx(1, "CEF API mismatch");
+	app.on_before_command_line_processing = switches;
+	app.get_browser_process_handler = getprocess;
+	process.on_already_running_app_relaunch = relaunch;
+	code = cef_execute_process(&args, &app, NULL);
+	if (code >= 0)
+		_exit(code);
+	while ((c = getopt(argc, argv, "C:dDe:fFiIkKmMnNr:sSu:vwz:")) != -1) {
+		switch (c) {
+		case 'C': stylefile = optarg; break;
+		case 'd': case 'D': diskcache = c == 'D'; break;
+		case 'k': case 'K': kiosk = c == 'K'; break;
+		case 'm': case 'M': styles = c == 'M'; break;
+		case 'n': case 'N': inspector = c == 'N'; break;
+		case 'r': scriptfile = optarg; break;
+		case 'u':
+			cef_string_clear(&settings.user_agent);
+			settings.user_agent = utf16(optarg);
+			break;
+		case 'z':
+			zoom = g_ascii_strtod(optarg, &end);
+			if (*end || !(zoom >= 0.25 && zoom <= 5))
+				errx(1, "expected zoom factor from 0.25 to 5");
+			initialzoom = log(zoom) / log(1.2);
+			break;
+		case 'e': embed = strtoul(optarg, NULL, 0); break;
+		case 'f': case 'F': full = c == 'F'; break;
+		case 'i': case 'I': noimages = c == 'i'; break;
+		case 's': case 'S': nojs = c == 's'; break;
+		case 'w': printid = 1; break;
+		case 'v': puts("surf CEF " CEF_VERSION); return 0;
+		default:
+			errx(1, "usage: surf [-dDfFiIkKmMnNsSvw] [-e xid] "
+			    "[-C css] [-r script] [-u agent] [-z zoom] [uri]");
+		}
+	}
+	dir = g_build_filename(g_get_user_config_dir(), "surf", NULL);
+	if (g_mkdir_with_parents(dir, 0700) < 0)
+		err(1, "%s", dir);
+	historyfile = g_build_filename(dir, "history.txt", NULL);
+	if (!scriptfile)
+		scriptfile = g_build_filename(dir, "script.js", NULL);
+	g_free(dir);
+	blocklist();
+	dir = g_build_filename(g_get_user_data_dir(), "surf", "cef", NULL);
+	settings.size = sizeof(settings);
+	settings.root_cache_path = utf16(dir);
+	settings.cache_path = utf16(dir);
+	settings.resources_dir_path = utf16(CEFLIB);
+	settings.locales_dir_path = utf16(CEFLIB "/locales");
+	settings.persist_session_cookies = 1;
+	settings.log_severity = LOGSEVERITY_WARNING;
+	g_free(dir);
+	if (!cef_initialize(&args, &settings, &app, NULL)) {
+		code = cef_get_exit_code();
+		return code == CEF_RESULT_CODE_NORMAL_EXIT_PROCESS_NOTIFIED ? 0 : code;
+	}
+	cef_string_clear(&settings.user_agent);
+	cef_string_clear(&settings.root_cache_path);
+	cef_string_clear(&settings.cache_path);
+	cef_string_clear(&settings.resources_dir_path);
+	cef_string_clear(&settings.locales_dir_path);
+	gtk_init(NULL, NULL);
+	window(embed);
+	if (printid) {
+		printf("%lu\n", xid);
+		fflush(stdout);
+	}
+	if (full)
+		gtk_window_fullscreen(GTK_WINDOW(win));
+	client.get_life_span_handler = getlife;
+	client.get_load_handler = getloads;
+	loads.on_load_end = loaded;
+	if (blocked) {
+		client.get_request_handler = getrequests;
+		requests.get_resource_request_handler = resource;
+	}
+	client.get_display_handler = getscreen;
+	client.get_keyboard_handler = getkeyboard;
+	client.get_focus_handler = getfocushandler;
+	focushandler.on_set_focus = setfocus;
+	client.get_download_handler = getdownloads;
+	life.on_before_close = closed;
+	life.on_before_popup = popup;
+	screen.on_address_change = address;
+	screen.on_title_change = titlechanged;
+	keyboard.on_pre_key_event = keyevent;
+	downloads.on_before_download = download;
+	observer.on_dev_tools_method_result = hintresult;
+	if (optind == argc)
+		session(0);
+	if (!cur)
+		load(argv[optind], 1);
+	cef_run_message_loop();
+	cef_shutdown();
+	if (blocked)
+		g_hash_table_unref(blocked);
 	return 0;
 }

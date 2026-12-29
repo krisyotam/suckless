@@ -1,48 +1,56 @@
-surf -- simple webkit-based browser
+surf
 
+A keyboard-driven X11 browser using the Chromium Embedded Framework C API.
+The page occupies the window until a prompt, completion or message appears.
 
-surf is a simple web browser based on WebKit/GTK+.
+Build
 
+Install GTK 3, Xlib, pkg-config and a Linux X11 CEF distribution supporting
+API 15800. Set CEFINC and CEFLIB in config.mk for the headers and runtime.
+CEFLIB must contain libcef.so, the Chromium resources and locales. Keep
+Chromium's sandbox available. No C++ wrapper or WebKit build is needed.
 
-REQUIREMENTS
+Install safecc from https://github.com/safe-c-project/safe-c/releases
+(tested with 0.5.32). The Makefile uses Safe C for keys, search and marks,
+extension management and page actions. GLib ownership contracts live in
+types/. Functions marked __unsafe cross library boundaries. The GTK, X11
+and CEF host in surf.c uses the system C compiler.
 
-  In order to build surf you need GTK+ and WebKit/GTK+ header files.
+    make clean
+    make
+    make check
+    make install PREFIX="$HOME/.local"
 
-  In order to use the functionality of the url-bar, also install dmenu:
-    http://tools.suckless.org/dmenu
+Edit config.h to change keys and engines.h to change searches. Keep
+config.def.h in sync with the distributed defaults. Run man surf for
+commands and options.
 
+Examples
 
-INSTALLATION
+    surf https://surf.suckless.org/
+    surf 'wiki Chromium'
+    surf 'gh browser'
 
-  Edit config.mk to match your local setup (surf is installed into the
-  /usr/local namespace by default).
+Press o to open a URL or search. Kagi is the default. Use t for a new tab,
+m to name a quickmark, go to recall one, or / to find text on the page.
+Tab and Shift-Tab cycle matches. Escape returns to browsing.
 
-  Afterwards enter the following command to build and install surf (if
-  necessary as root):
+Extensions
 
-    make clean install
+Use unpacked Chromium extensions from trusted sources. In Surf type
+:ext add /absolute/path/to/reader and press Enter. Restart Surf. The
+directory basename is the name for :ext disable reader, :ext enable reader
+and :ext remove reader. The files stay in their original directory.
+:ext list reports the configuration for the next launch. Chromium validates
+manifests at startup. No toolbar, extension popup or store installer is
+provided. Content scripts can run in the page. Availability of other
+extension APIs depends on CEF.
 
+Data
 
-RUNNING SURF
+Surf reads qutebrowser quickmarks and bookmarks without writing to them.
+Surf writes its own files under $XDG_CONFIG_HOME/surf and Chromium uses
+$XDG_DATA_HOME/surf/cef. A second launch opens a tab in the running profile.
+The private-window commands delegate to the existing qutebrowser profiles.
 
-  surf [URI]
-
-  See the manpage for further options.
-
-
-RUNNING SURF IN TABBED
-
-  For running surf in tabbed there is a script included in the
-  distribution, which is run like this:
-
-    surf-open.sh [URI]
-
-  Further invocations of the script will run surf with the specified URI
-  in this instance of tabbed.
-
-  tabbed: http://tools.suckless.org/tabbed
-
-
-LICENSE
-
-  MIT
+MIT. See ../LICENSE.
