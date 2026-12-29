@@ -8,7 +8,7 @@ surf: $(OBJ)
 	$(CC) $(LDFLAGS) -o $@ $(OBJ) $(LDLIBS)
 
 surf.o: keys.h actions.h extensions.h search.h
-actions.o: actions.h search.h
+actions.o: actions.h
 search.o: search.h engines.h types/search-glib.h
 extensions.o: extensions.h types/ext-glib.h
 keys.o test-keys.o: config.h keys.h
@@ -21,6 +21,8 @@ check: test-search test-extensions test-keys
 	./test-extensions
 	./test-keys
 
+test-search.o: search.h
+test-extensions.o: extensions.h
 test-search: test-search.o search.o
 test-extensions: test-extensions.o extensions.o
 test-keys: test-keys.o keys.o

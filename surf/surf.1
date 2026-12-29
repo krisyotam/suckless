@@ -5,6 +5,7 @@ surf \- keyboard-driven Chromium browser for X11
 .B surf
 .RB [ \-dDfFiIkKmMnNsSvw ]
 .RB [ \-e " xid" ]
+.RB [ \-P " incog|tor|i2p" ]
 .RB [ \-C " css" ]
 .RB [ \-r " script" ]
 .RB [ \-u " user-agent" ]
@@ -38,6 +39,9 @@ Disable or enable the inspector shortcut.
 .B \-s, \-S
 Disable or enable JavaScript.
 .TP
+.BI \-P " mode"
+Open a separate incog, tor or i2p window. See PRIVATE WINDOWS.
+.TP
 .BI \-e " xid"
 Embed in an XEmbed host.
 .TP
@@ -60,12 +64,13 @@ Print the X window ID.
 Print the CEF and Chromium version.
 .SH KEYS
 .TP
-.B o, O, t
-Open a URL or search, edit the current URL, or open in a new tab.
+.B o, go, O, t, gO
+Open a URL or search, edit the current URL, open a new tab (O or t),
+or edit the current URL in a new tab.
 Tab and Shift-Tab cycle completions. Use Return to accept or Escape to cancel.
 .TP
-.B m, go, gn, M
-Save a named quickmark, load one here or in a new tab, or bookmark the page.
+.B m, ,q, B, gn, M
+Save a named quickmark, load one here, load in a new tab (B or gn), or bookmark.
 .TP
 .B /, ?, n, N
 Find forward or backward, repeat or reverse the last find.
@@ -83,14 +88,36 @@ Back, back, forward, reload, or reload ignoring cache.
 .B F, J, d, u
 Previous tab, next tab, close tab, or reopen the last closed tab.
 .TP
-.B yy, p, +, \-, =
+.B yy, pp, +, \-, =
 Copy the URL, open clipboard text, zoom in, zoom out, or reset zoom.
 .TP
 .B xb, xt, xx
 Toggle the status line, tab list, or both at the bottom of the window.
 .TP
-.B Ctrl-g, Ctrl-s, Ctrl-f, Ctrl-m, Ctrl-h, Ctrl-l, Ctrl-r
-Edit the URL, search, find, bookmark, go back, go forward or reload.
+.B Ctrl-g, Ctrl-s, Ctrl-/, Ctrl-m, Ctrl-h, Ctrl-l, Ctrl-r
+Edit the URL, stop, find, bookmark, go home, go forward or reload.
+.TP
+.B Ctrl-f, Ctrl-b, Ctrl-d, Ctrl-u
+Scroll one page forward or back, or half a page down or up.
+.TP
+.B gt, T, g0, g$, gJ, gK, gC, co
+Select a tab by name or number, go to the first or last tab, move right
+or left, clone the current URL, or close the other unpinned tabs.
+.TP
+.B Ctrl-p, Alt-m, Ctrl-Tab, Ctrl-v
+Pin, mute, return to the last tab or pass keys through until Shift-Escape.
+.TP
+.B gb, gB, Sh, gi, gf, gd
+Pick a bookmark here or in a new tab, show history, focus an input,
+show source or download the current resource.
+.TP
+.B ,p, ,P, ,o
+Run the configured pp, qute-pass or pp totp helper on an HTTPS page.
+The existing helpers must be installed separately.
+.TP
+.B Ctrl-p, Ctrl-n, Ctrl-w, Ctrl-u, Ctrl-k, Ctrl-y in the prompt
+Recall earlier or later commands, remove a word, remove to the start or
+end of the line, or reinsert removed text.
 .TP
 .B Ctrl-Shift-p, Ctrl-Shift-o, F11
 Print, inspect or switch fullscreen.
@@ -133,11 +160,23 @@ Chromium checks the manifest. Extensions requiring toolbar UI are unsuitable.
 Toggle JavaScript or images for the current site, or dark mode for the tab.
 .TP
 .B :tor, :i2p, :incog
-Launch the matching temporary qutebrowser profile with an optional URL
-or search. The shortcuts ,t and ,n open the Tor and incognito prompts.
+Launch the matching temporary Surf profile with an optional address
+or search. Use ,t or ,n to enter the Tor or incognito prompt.
 .TP
 .B :w, :session-load, :q, :wq
 Save tabs, load saved tabs, or save and quit. Both quit commands save.
+.SH PRIVATE WINDOWS
+Separate processes keep temporary profiles in /dev/shm and remove them
+on normal exit. No normal history, session, marks or extensions are loaded.
+The incognito window uses gray and starts with JavaScript enabled.
+Tor and I2P windows use purple, default to JavaScript off, and use the
+qutebrowser proxy settings on ports 9052 (SOCKS5) and 4444 (HTTP).
+Use :js to toggle JavaScript per site. Chromium remains identifiable.
+Use Tor Browser for anonymity.
+.SH APPEARANCE
+The normal interface follows the X root property _SRS_APPEARANCE.
+A value of dark chooses Night, otherwise Surf uses Folio Minimal.
+The ,dm toggle changes forced web rendering independently.
 .SH FILES
 Settings, quickmarks, bookmarks, history.txt, session, extensions,
 script.js, styles and the optional adblock file live under

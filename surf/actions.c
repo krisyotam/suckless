@@ -3,13 +3,11 @@
 #include <string.h>
 
 #include "actions.h"
-#include "search.h"
 
 #define SCRIPTS "/usr/share/qutebrowser/userscripts/"
 #define READER "/usr/lib/node_modules/@mozilla/readability/Readability.js"
 
 static const char *_Nullable after(const char *text, const char *prefix);
-static const char *_Nullable argument(const char *text, const char *name);
 static int hashost(const char *url);
 static int weburl(const char *url);
 static void reply(const char *line);
@@ -17,7 +15,6 @@ static void result(GObject *obj, GAsyncResult *res, void *data);
 static void writepage(const char *html, void *data);
 static void userscript(const char *path, int add, const char *url,
     const char *title, int page, int hint);
-static void privatewindow(const char *mode, const char *text);
 static void play(const char *url);
 static void zotero(const char *url, const char *title, int hint);
 static void reader(void);
@@ -33,19 +30,6 @@ after(const char *text, const char *prefix)
 	if (*prefix)
 		return NULL;
 	return text;
-}
-
-static const char *_Nullable
-argument(const char *text, const char *name)
-{
-	const char *__null_terminated tail;
-
-	tail = after(text, name);
-	if (!tail || (*tail && *tail != ' '))
-		return NULL;
-	if (*tail)
-		tail++;
-	return tail;
 }
 
 /* GLib owns the hostname until g_uri_unref. */
@@ -142,40 +126,6 @@ userscript(const char *path, int add, const char *url,
 }
 
 __unsafe static void
-privatewindow(const char *mode, const char *text)
-{
-	GSubprocessLauncher *l;
-	GSubprocess *proc;
-	char *__single config, *__null_terminated url;
-
-	url = resolve(text);
-	if (!url || (!weburl(url) && strcmp(url, "about:blank"))) {
-		message("Expected a web address or search");
-		g_free(url);
-		return;
-	}
-	config = g_build_filename(g_get_user_config_dir(), "qutebrowser",
-	    "config.py", NULL);
-	l = g_subprocess_launcher_new(G_SUBPROCESS_FLAGS_STDOUT_SILENCE |
-	    G_SUBPROCESS_FLAGS_STDERR_SILENCE);
-	g_subprocess_launcher_setenv(l, "QUTE_NET", mode, TRUE);
-	if (!g_file_test(config, G_FILE_TEST_IS_REGULAR)) {
-		message("Missing qutebrowser profile");
-	} else {
-		proc = g_subprocess_launcher_spawn(l, NULL,
-		    "/usr/bin/qutebrowser", "-T", "-C", config, "--", url,
-		    NULL);
-		if (proc)
-			g_object_unref(proc);
-		else
-			message("Cannot start qutebrowser");
-	}
-	g_object_unref(l);
-	g_free(config);
-	g_free(url);
-}
-
-__unsafe static void
 play(const char *url)
 {
 	GSubprocess *proc;
@@ -232,27 +182,37 @@ reader(void)
 __unsafe static void
 style(const char *name)
 {
-	char *__single css, *__single escaped, *__single js, *__single path;
+	char *__single css, *__single escaped, *__single path, *__single sheet;
+	const char *__single root;
 
+	if (samestyle(name)) {
+		setstyle("", "");
+		return;
+	}
+	root = g_get_user_config_dir();
 	path = g_strdup_printf("%s/qutebrowser/solarized-everything-css/"
-	    "css/%s/%s-all-sites.css", g_get_user_config_dir(), name, name);
-	if (g_file_get_contents(path, &css, NULL, NULL)) {
-		escaped = g_uri_escape_string(css, NULL, FALSE);
-		js = g_strdup_printf("(()=>{const d=document,"
-		    "old=d.adoptedStyleSheets.find(s=>s.surfTheme);"
-		    "d.adoptedStyleSheets=d.adoptedStyleSheets.filter("
-		    "s=>s!==old);if(old?.surfTheme==='%s')return;"
-		    "const s=new CSSStyleSheet();s.surfTheme='%s';"
-		    "s.replaceSync(decodeURIComponent('%s'));"
-		    "d.adoptedStyleSheets.push(s)})()", name, name, escaped);
-		script(js);
-		g_free(js);
-		g_free(escaped);
-		g_free(css);
-	} else {
+	    "css/%s/%s-all-sites.css", root, name, name);
+	if (!g_file_test(path, G_FILE_TEST_IS_REGULAR)) {
+		g_free(path);
+		path = g_strdup_printf("%s/surf/styles/%s-all-sites.css",
+		    root, name);
+	}
+	if (!g_file_get_contents(path, &css, NULL, NULL)) {
+		g_free(path);
 		message("Missing Solarized Everything CSS stylesheet");
+		return;
 	}
 	g_free(path);
+	escaped = g_uri_escape_string(css, NULL, FALSE);
+	g_free(css);
+	sheet = g_strdup_printf("(()=>{const d=document,"
+	    "s=new CSSStyleSheet();s.surfTheme=true;"
+	    "s.replaceSync(decodeURIComponent('%s'));"
+	    "d.adoptedStyleSheets=[...d.adoptedStyleSheets.filter("
+	    "t=>!t.surfTheme),s]})()", escaped);
+	g_free(escaped);
+	setstyle(name, sheet);
+	g_free(sheet);
 }
 
 int
@@ -265,13 +225,7 @@ action(const char *text, const char *url, const char *title)
 		url = "";
 	if (!title)
 		title = "";
-	if ((arg = argument(text, "tor"))) {
-		privatewindow("tor", arg);
-	} else if ((arg = argument(text, "incog"))) {
-		privatewindow("incog", arg);
-	} else if ((arg = argument(text, "i2p"))) {
-		privatewindow("i2p", arg);
-	} else if (!strcmp(text, "mpv")) {
+	if (!strcmp(text, "mpv")) {
 		if (weburl(url))
 			play(url);
 		else
@@ -279,7 +233,7 @@ action(const char *text, const char *url, const char *title)
 	} else if (!strcmp(text, "feeds")) {
 		userscript(SCRIPTS "openfeeds", 0, url, title, 1, 0);
 	} else if (!strcmp(text, "pin") || !strcmp(text, "pin add")) {
-		userscript("pin", strcmp(text, "pin"), url, title, 0, 0);
+		userscript(pinprogram(), strcmp(text, "pin"), url, title, 0, 0);
 	} else if (!strcmp(text, "rss") || !strcmp(text, "rss add")) {
 		if (strcmp(text, "rss") && !weburl(url))
 			message("RSS needs a web URL");

@@ -2,10 +2,12 @@
 #include <X11/XKBlib.h>
 #include <X11/Xatom.h>
 #include <err.h>
+#include <ftw.h>
 #include <gdk/gdkx.h>
 #include <gtk/gtk.h>
 #include <gtk/gtkx.h>
 #include <math.h>
+#include <sqlite3.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -45,8 +47,8 @@ typedef struct {
 	cef_registration_t *registration;
 	int pending;
 	int mode;
-	int dark;
 	int closing;
+	int pinned;
 } Tab;
 
 typedef struct {
@@ -61,29 +63,39 @@ static int release(cef_base_ref_counted_t *base);
 static int one(cef_base_ref_counted_t *base);
 static int alive(cef_base_ref_counted_t *base);
 static void prompt(const char *text);
-static void newtab(const char *url);
+static void newtab(const char *url, int background);
 static void selecttab(Tab *tab);
 static void refresh(void);
+static void paintmenu(void);
 static void find(const char *text, int forward, int next);
 static void closeall(void);
+static void restorejs(void);
 static void hint(const char *mode, int key);
 
 static GtkWidget *win, *stack, *bar, *entry, *status, *tabs, *menu;
-static GtkWidget *rows[7];
-static char *choices[G_N_ELEMENTS(rows)], *lastfind, *lastclosed;
+static GtkWidget *rows[24], *heading;
+enum { NORMAL, INCOG, TOR, I2P };
+static const char *modes[] = { "", "INCOG", "TOR", "I2P" };
+static int private, proxied;
+static char temporary[] = "/dev/shm/surf-XXXXXX", *harden;
+static void openwindow(const char *mode, const char *text);
+static GtkWidget *names[G_N_ELEMENTS(rows)], *urls[G_N_ELEMENTS(rows)];
+static char *lastfind, *lastclosed;
 static int nchoices, selected, cycling, findforward, insert, hinting;
 static int showstatus, showtabs, quitting, nojs, noimages;
-static unsigned int timeout;
+static unsigned int timeout, generation;
 static Display *display;
 static Window xid;
 static Atom uri, go, searchprop;
 static GList *pages;
-static Tab *cur;
+static Tab *cur, *previous;
+static int count, passthrough;
 static char chord[8];
 static char *scriptfile, *stylefile, *historyfile;
 static int styles = 1, diskcache, inspector = 1, kiosk;
 static double initialzoom;
-static GHashTable *blocked;
+static GHashTable *blocked, *jsorigins;
+static int customagent;
 static cef_dev_tools_message_observer_t observer = {
 	.base = BASE(cef_dev_tools_message_observer_t)
 };
@@ -204,6 +216,242 @@ source(void (*callback)(const char *, void *), void *data)
 	DROP(frame);
 }
 
+/* The same X11 root property drives Folio in qutebrowser. */
+static GtkCssProvider *folio;
+static Atom appearance;
+static int dark = -1;
+
+static void
+runjs(cef_frame_t *frame, const char *js)
+{
+	cef_string_t code;
+
+	code = utf16(js);
+	frame->execute_java_script(frame, &code, NULL, 1);
+	cef_string_clear(&code);
+}
+
+static char *theme, *sheet;
+
+int
+samestyle(const char *name)
+{
+	return !g_strcmp0(name, theme);
+}
+
+void
+setstyle(const char *name, const char *js)
+{
+	cef_frame_t *frame;
+	GList *p;
+	Tab *t;
+
+	g_free(theme);
+	g_free(sheet);
+	theme = *name ? g_strdup(name) : NULL;
+	sheet = *js ? g_strdup(js) : NULL;
+	if (!sheet)
+		js = "document.adoptedStyleSheets="
+		    "document.adoptedStyleSheets.filter(s=>!s.surfTheme)";
+	for (p = pages; p; p = p->next) {
+		t = p->data;
+		if (t->closing || (!g_str_has_prefix(t->url, "https://") &&
+		    !g_str_has_prefix(t->url, "http://")))
+			continue;
+		if ((frame = t->browser->get_main_frame(t->browser))) {
+			runjs(frame, js);
+			DROP(frame);
+		}
+	}
+}
+
+static void
+blank(cef_frame_t *frame)
+{
+	runjs(frame, private ?
+	    "if(location.href==='about:blank')"
+	    "document.documentElement.style.backgroundColor='#0c0c0c'" : dark ?
+	    "if(location.href==='about:blank')"
+	    "document.documentElement.style.backgroundColor='#161616'" :
+	    "if(location.href==='about:blank')"
+	    "document.documentElement.style.backgroundColor='#ffffff'");
+}
+
+static int forced;
+
+static void
+emulate(Tab *t, const char *commandname, const char *params)
+{
+	cef_dictionary_value_t *args;
+	cef_string_t method;
+	cef_value_t *json;
+
+	json = cef_parse_json_buffer(params, strlen(params), JSON_PARSER_RFC);
+	if (!json)
+		return;
+	args = json->get_dictionary(json);
+	method = utf16(commandname);
+	if (args)
+		t->host->execute_dev_tools_method(t->host, 0, &method, args);
+	cef_string_clear(&method);
+	DROP(json);
+}
+
+static void
+documentstart(Tab *t)
+{
+	cef_dictionary_value_t *args;
+	cef_string_t method, key, source;
+
+	if (!harden)
+		return;
+	method = utf16("Page.addScriptToEvaluateOnNewDocument");
+	key = utf16("source");
+	source = utf16(harden);
+	args = cef_dictionary_value_create();
+	args->set_string(args, &key, &source);
+	t->host->execute_dev_tools_method(t->host, 0, &method, args);
+	cef_string_clear(&source);
+	cef_string_clear(&key);
+	cef_string_clear(&method);
+}
+
+static void
+media(Tab *t)
+{
+	emulate(t, "Emulation.setEmulatedMedia", dark && !proxied ?
+	    "{\"features\":[{\"name\":\"prefers-color-scheme\","
+	    "\"value\":\"dark\"}]}" :
+	    "{\"features\":[{\"name\":\"prefers-color-scheme\","
+	    "\"value\":\"light\"}]}");
+}
+
+static void
+scheme(void)
+{
+	cef_request_context_t *ctx;
+	cef_frame_t *frame;
+	unsigned char *s = NULL;
+	unsigned long n, left;
+	int fmt, night = 0;
+	char *style;
+	Atom type;
+	GList *p;
+	Tab *t;
+
+	if (XGetWindowProperty(display, DefaultRootWindow(display), appearance,
+	    0, 16, False, AnyPropertyType, &type, &fmt, &n, &left, &s) ==
+	    Success && s && fmt == 8)
+		night = !strcmp(g_strstrip((char *)s), "dark");
+	if (s)
+		XFree(s);
+	if (private)
+		night = 1;
+	if (night == dark)
+		return;
+	dark = night;
+	style = g_strdup_printf(
+	    "@define-color paper %s; @define-color ink %s;"
+	    "@define-color panel %s; @define-color text %s;"
+	    "@define-color edge %s; @define-color stripe %s;"
+	    "@define-color selected %s; @define-color muted %s;"
+	    "@define-color link %s;"
+	    "label, entry {font: 13px monospace; padding: 1px 5px;"
+	    "color: @text; background: @paper; border-radius: 0;"
+	    "border: none; box-shadow: none; min-height: 18px;}"
+	    "#tabs, #status, #message {color: @ink; background: @panel;}"
+	    "#tabs {color: @muted;}"
+	    "#insert {color: %s; background: %s;}"
+	    "#pass {color: @link; background: %s;}"
+	    "#completion {background: @stripe;}"
+	    "#category {background: @panel; color: @ink; font-weight: bold;"
+	    "border: 1px solid @edge; border-width: 1px 0; padding: 0 5px;}"
+	    "#completion #even label {background: @stripe;}"
+	    "#completion #sel label {color: @text; background: @selected;"
+	    "border: 1px solid @edge; border-width: 1px 0; padding: 0 5px;}"
+	    "entry {border-top: 1px solid @edge; caret-color: @text;}"
+	    "entry selection, menuitem:hover {color: @text; background: @selected;}"
+	    "menu, menuitem, tooltip {color: @text; background: @paper;}",
+	    dark ? "#161616" : "#ffffff", dark ? "#e6e6e3" : "#191918",
+	    dark ? "#262628" : "#f7f7f6", dark ? "#f1f1f1" : "#191918",
+	    dark ? "#5c5c5c" : "#cccccc", dark ? "#1d1d1d" : "#fafafa",
+	    dark ? "#363636" : "#ececec", dark ? "#b4b4b1" : "#626260",
+	    dark ? "#91c8ff" : "#075eb5", dark ? "#7ee2a8" : "#137333",
+	    dark ? "#203a2c" : "#e6f4eb", dark ? "#20354b" : "#e2effc");
+	if (private) {
+		char *normal;
+
+		normal = style;
+		style = g_strdup_printf("%s"
+		    "#tabs, #message, #status, entry {background:#141414;"
+		    "color:#d0d0d0; border-color:%s;}"
+		    "#tabs {color:#9a9a9a; border-bottom:2px solid %s;}"
+		    "#status {color:#7fb07f;}"
+		    "#completion, #completion #even label {background:#101010;}"
+		    "#completion label {background:#0c0c0c; color:#d0d0d0;}"
+		    "#completion #category {color:#7fb07f; background:#141414;"
+		    "border-color:%s;}"
+		    "#completion #sel label {background:#141414; color:#d0d0d0;"
+		    "border-color:#262626;}"
+		    "#insert {background:#1d2b1d; color:#d0d0d0;}"
+		    "#pass {background:%s; color:#d0d0d0;}",
+		    normal, proxied ? "#9b6fc0" : "#8a8a8a",
+		    proxied ? "#9b6fc0" : "#8a8a8a",
+		    proxied ? "#9b6fc0" : "#8a8a8a",
+		    proxied ? "#2b1f38" : "#262626");
+		g_free(normal);
+	}
+	gtk_css_provider_load_from_data(folio, style, -1, NULL);
+	g_free(style);
+	ctx = cef_request_context_get_global_context();
+	ctx->set_chrome_color_scheme(ctx, dark && !proxied ? CEF_COLOR_VARIANT_DARK :
+	    CEF_COLOR_VARIANT_LIGHT, 0);
+	DROP(&ctx->base);
+	for (p = pages; p; p = p->next) {
+		t = p->data;
+		if (t->closing)
+			continue;
+		media(t);
+		if (!strcmp(t->url, "about:blank") &&
+		    (frame = t->browser->get_main_frame(t->browser))) {
+			blank(frame);
+			DROP(frame);
+		}
+	}
+	refresh();
+	paintmenu();
+}
+
+static GdkFilterReturn
+appearancechange(GdkXEvent *event, GdkEvent *unused, void *data)
+{
+	XEvent *x = event;
+
+	if (x->type == PropertyNotify && x->xproperty.atom == appearance)
+		scheme();
+	return GDK_FILTER_CONTINUE;
+}
+
+static void
+watchtheme(void)
+{
+	GdkWindow *root;
+
+	folio = gtk_css_provider_new();
+	gtk_style_context_add_provider_for_screen(gtk_widget_get_screen(win),
+	    GTK_STYLE_PROVIDER(folio), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
+	gtk_widget_set_name(menu, "completion");
+	gtk_widget_set_name(heading, "category");
+	gtk_widget_set_name(tabs, "tabs");
+	gtk_widget_set_name(status, "status");
+	appearance = XInternAtom(display, "_SRS_APPEARANCE", False);
+	root = gdk_get_default_root_window();
+	gdk_window_set_events(root, gdk_window_get_events(root) |
+	    GDK_PROPERTY_CHANGE_MASK);
+	gdk_window_add_filter(root, appearancechange, NULL);
+	scheme();
+}
+
 void
 script(const char *js)
 {
@@ -227,7 +475,7 @@ load(const char *text, int tab)
 
 	url = resolve(text);
 	if (tab || !cur) {
-		newtab(url);
+		newtab(url, tab == 2);
 	} else if ((frame = cur->browser->get_main_frame(cur->browser))) {
 		addr = utf16(url);
 		frame->load_url(frame, &addr);
@@ -262,14 +510,21 @@ refresh(void)
 
 	if (!cur)
 		return;
-	title = g_strdup_printf("%s - surf", *cur->title ? cur->title : cur->url);
+	title = g_strdup_printf("%s%s%s - surf", modes[private],
+	    private ? " " : "", *cur->title ? cur->title : cur->url);
 	gtk_window_set_title(GTK_WINDOW(win), title);
 	g_free(title);
 	XChangeProperty(display, xid, uri, XA_STRING, 8, PropModeReplace,
 	    (unsigned char *)cur->url, strlen(cur->url));
 	if (!timeout) {
-		gtk_label_set_text(GTK_LABEL(status), insert ? "INSERT" : cur->url);
-		gtk_widget_set_visible(status, (showstatus || insert) &&
+		gtk_widget_set_name(status, insert ? "insert" :
+		    passthrough ? "pass" : "status");
+		title = g_strdup_printf("%s%s%s", modes[private],
+		    private ? "  " : "", passthrough ? "PASSTHROUGH" :
+		    insert ? "INSERT" : cur->url);
+		gtk_label_set_text(GTK_LABEL(status), title);
+		g_free(title);
+		gtk_widget_set_visible(status, (showstatus || insert || passthrough) &&
 		    !gtk_widget_get_visible(entry));
 	}
 	if (!showtabs)
@@ -277,10 +532,19 @@ refresh(void)
 	s = g_string_new(NULL);
 	for (p = pages; p; p = p->next) {
 		t = p->data;
-		g_string_append_printf(s, "%s%s%s    ", t == cur ? "[" : "",
-		    *t->title ? t->title : t->url, t == cur ? "]" : "");
+		title = g_markup_escape_text(*t->title ? t->title : t->url, -1);
+		if (t == cur)
+			g_string_append_printf(s, "<span background='%s' "
+			    "foreground='%s'>  %s  </span>",
+			    private ? (proxied ? "#2b1f38" : "#262626") :
+			    dark ? "#363636" : "#ececec",
+			    private ? "#d0d0d0" :
+			    dark ? "#f1f1f1" : "#191918", title);
+		else
+			g_string_append_printf(s, "  %s  ", title);
+		g_free(title);
 	}
-	gtk_label_set_text(GTK_LABEL(tabs), s->str);
+	gtk_label_set_markup(GTK_LABEL(tabs), s->str);
 	g_string_free(s, TRUE);
 }
 
@@ -297,6 +561,7 @@ message(const char *text)
 {
 	if (timeout)
 		g_source_remove(timeout);
+	gtk_widget_set_name(status, "message");
 	gtk_label_set_text(GTK_LABEL(status), text);
 	gtk_widget_show(status);
 	timeout = g_timeout_add(2700, dismiss, NULL);
@@ -316,7 +581,8 @@ address(cef_display_handler_t *self, cef_browser_t *browser,
 	g_free(t->url);
 	t->url = utf8(url);
 	if (t == cur) {
-		insert = hinting = 0;
+		generation++;
+		insert = hinting = count = 0;
 		chord[0] = 0;
 	}
 	refresh();
@@ -361,15 +627,18 @@ selecttab(Tab *t)
 		return;
 	if (cur && !cur->closing)
 		cur->host->set_focus(cur->host, 0);
+	if (cur && cur != t && !cur->closing)
+		previous = cur;
+	generation++;
 	cur = t;
-	insert = hinting = 0;
+	chord[0] = count = passthrough = insert = hinting = 0;
 	gtk_stack_set_visible_child(GTK_STACK(stack), t->view);
 	refresh();
 	focus();
 }
 
 static void
-newtab(const char *url)
+newtab(const char *url, int background)
 {
 	cef_browser_settings_t settings = { 0 };
 	cef_window_info_t info = { 0 };
@@ -392,6 +661,12 @@ newtab(const char *url)
 	info.bounds.height = gtk_widget_get_allocated_height(stack);
 	settings.size = sizeof(settings);
 	settings.javascript = nojs ? STATE_DISABLED : STATE_DEFAULT;
+	if (private) {
+		settings.webgl = STATE_DISABLED;
+		settings.javascript_access_clipboard = STATE_DISABLED;
+		if (proxied)
+			settings.remote_fonts = STATE_DISABLED;
+	}
 	settings.image_loading = noimages ? STATE_DISABLED : STATE_DEFAULT;
 	addr = utf16(url);
 	XSync(display, False);
@@ -401,6 +676,11 @@ newtab(const char *url)
 	if (!t->browser)
 		errx(1, "cannot create CEF browser");
 	t->host = t->browser->get_host(t->browser);
+	documentstart(t);
+	media(t);
+	if (forced)
+		emulate(t, "Emulation.setAutoDarkModeOverride",
+		    "{\"enabled\":true}");
 	if (initialzoom)
 		t->host->set_zoom_level(t->host, initialzoom);
 	XSync(cef_get_xdisplay(), False);
@@ -408,7 +688,12 @@ newtab(const char *url)
 	t->title = g_strdup("");
 	pages = g_list_append(pages, t);
 	g_signal_connect(t->view, "size-allocate", G_CALLBACK(resize), t);
-	selecttab(t);
+	if (background && cur) {
+		refresh();
+		focus();
+	} else {
+		selecttab(t);
+	}
 }
 
 static void
@@ -433,6 +718,8 @@ closed(cef_life_span_handler_t *self, cef_browser_t *browser)
 	p = g_list_find(pages, t);
 	next = p->next ? p->next->data : p->prev ? p->prev->data : NULL;
 	pages = g_list_delete_link(pages, p);
+	if (previous == t)
+		previous = NULL;
 	if (cur == t) {
 		cur = NULL;
 		selecttab(next);
@@ -451,15 +738,66 @@ closed(cef_life_span_handler_t *self, cef_browser_t *browser)
 }
 
 static void
-cycle(int forward)
+tabpos(const char *arg, int move)
 {
+	Tab *target;
 	GList *p;
+	char *end;
+	int total, pos;
+	gint64 n;
 
-	p = g_list_find(pages, cur);
-	p = forward ? p->next : p->prev;
-	if (!p)
-		p = forward ? pages : g_list_last(pages);
-	selecttab(p->data);
+	total = g_list_length(pages);
+	pos = g_list_index(pages, cur);
+	if (!move && !strcmp(arg, "last")) {
+		selecttab(previous);
+		return;
+	}
+	if (!strcmp(arg, "+") || (!*arg && !move)) {
+		n = (pos + 1) % total;
+	} else if (!strcmp(arg, "-")) {
+		n = (pos + total - 1) % total;
+	} else if (!*arg || !strcmp(arg, "start")) {
+		n = 0;
+	} else if (!strcmp(arg, "end")) {
+		n = total - 1;
+	} else {
+		n = g_ascii_strtoll(arg, &end, 10);
+		if (*end || !n) {
+			for (p = pages; p && !move; p = p->next) {
+				target = p->data;
+				if (g_str_match_string(arg, target->title, TRUE)
+				    || g_str_match_string(arg, target->url, TRUE)) {
+					selecttab(target);
+					return;
+				}
+			}
+			message("No matching tab");
+			return;
+		}
+		n = n < 0 ? n + total : n - 1;
+	}
+	if (n < 0 || n >= total) {
+		message("No such tab");
+	} else if (move) {
+		pages = g_list_remove(pages, cur);
+		pages = g_list_insert(pages, cur, n);
+		refresh();
+	} else {
+		target = g_list_nth_data(pages, n);
+		selecttab(target == cur && previous ? previous : target);
+	}
+}
+
+static void
+onlytab(void)
+{
+	GList *p, *next;
+
+	for (p = pages; p; p = next) {
+		next = p->next;
+		if (p->data != cur && !((Tab *)p->data)->pinned)
+			closetab(p->data);
+	}
 }
 
 static void
@@ -481,21 +819,143 @@ find(const char *text, int forward, int next)
 	cef_string_clear(&term);
 }
 
-static int quick;
-static char *prefix;
+typedef struct {
+	char *text;
+	char *name;
+	char *url;
+} Choice;
+
+static GArray *choices;
+static int quick, first;
+static char *prefix, *filter;
+
+static void
+freechoice(void *data)
+{
+	Choice *item = data;
+
+	g_free(item->text);
+	g_free(item->name);
+	g_free(item->url);
+}
 
 static void
 offer(const char *name, const char *url)
 {
-	char *line;
+	Choice item;
 
-	if (nchoices >= (int)G_N_ELEMENTS(rows))
+	item.text = g_strconcat(prefix, quick ? name : url, NULL);
+	item.name = g_strdup(name);
+	item.url = g_strdup(url);
+	g_array_append_val(choices, item);
+	nchoices++;
+}
+
+static void
+paintmatch(GtkWidget *widget, const char *text)
+{
+	char *html, *before, *match, *after;
+	const char *p;
+	size_t len;
+
+	len = filter ? strlen(filter) : 0;
+	if (len) {
+		for (p = text; *p; p = g_utf8_next_char(p))
+			if (!g_ascii_strncasecmp(p, filter, len))
+				break;
+		if (*p) {
+			before = g_markup_escape_text(text, p - text);
+			match = g_markup_escape_text(p, len);
+			after = g_markup_escape_text(p + len, -1);
+			html = g_strdup_printf("%s<span foreground='%s'>"
+			    "%s</span>%s", before, private ? "#7fb07f" : dark ? "#91c8ff" : "#075eb5",
+			    match, after);
+			gtk_label_set_markup(GTK_LABEL(widget), html);
+			g_free(html);
+			g_free(before);
+			g_free(match);
+			g_free(after);
+			return;
+		}
+	}
+	gtk_label_set_text(GTK_LABEL(widget), text);
+}
+
+static void
+paintmenu(void)
+{
+	Choice *c;
+	int i, n, visible;
+
+	if (!choices)
 		return;
-	line = g_strdup_printf("%-20s   %s", name, url);
-	gtk_label_set_text(GTK_LABEL(rows[nchoices]), line);
-	gtk_widget_show(rows[nchoices]);
-	g_free(line);
-	choices[nchoices++] = g_strconcat(prefix, quick ? name : url, NULL);
+	visible = CLAMP(gtk_widget_get_allocated_height(win) / 42 - 1,
+	    3, (int)G_N_ELEMENTS(rows));
+	if (selected < first)
+		first = MAX(0, selected);
+	if (selected >= first + visible)
+		first = selected - visible + 1;
+	for (i = 0; i < (int)G_N_ELEMENTS(rows); i++) {
+		n = i + first;
+		if (i >= visible || n >= nchoices) {
+			gtk_widget_hide(rows[i]);
+			continue;
+		}
+		c = &g_array_index(choices, Choice, n);
+		paintmatch(names[i], c->name);
+		paintmatch(urls[i], c->url);
+		gtk_widget_set_name(rows[i], selected == n ? "sel" :
+		    n % 2 ? "even" : "odd");
+		gtk_widget_show_all(rows[i]);
+	}
+	if (nchoices) {
+		gtk_widget_set_size_request(menu, -1,
+		    gtk_widget_get_allocated_height(win) / 2 - 20);
+		gtk_widget_show(heading);
+	}
+	gtk_widget_set_visible(menu, nchoices > 0 && gtk_widget_get_visible(entry));
+}
+
+/* Open qutebrowser's index read-only. It remains the owner of its history. */
+static void
+qhistory(const char *query)
+{
+	sqlite3_stmt *stmt;
+	sqlite3 *db;
+	const char *url, *title;
+	char *path;
+	int i;
+
+	path = g_build_filename(g_get_user_data_dir(), "qutebrowser",
+	    "history.sqlite", NULL);
+	if (!g_file_test(path, G_FILE_TEST_IS_REGULAR)) {
+		g_free(path);
+		return;
+	}
+	if (sqlite3_open_v2(path, &db, SQLITE_OPEN_READONLY, NULL) != SQLITE_OK)
+		goto done;
+	if (sqlite3_prepare_v2(db, "SELECT url,title FROM CompletionHistory "
+	    "WHERE (url LIKE 'https://%' OR url LIKE 'http://%') AND "
+	    "(instr(lower(url),lower(?1)) OR instr(lower(title),lower(?1))) "
+	    "ORDER BY last_atime DESC LIMIT 40", -1, &stmt, NULL) != SQLITE_OK)
+		goto done;
+	sqlite3_bind_text(stmt, 1, query, -1, SQLITE_STATIC);
+	while (sqlite3_step(stmt) == SQLITE_ROW) {
+		url = (const char *)sqlite3_column_text(stmt, 0);
+		title = (const char *)sqlite3_column_text(stmt, 1);
+		if (!url || !title || !g_utf8_validate(url, -1, NULL) ||
+		    !g_utf8_validate(title, -1, NULL) || strpbrk(url, "\r\n"))
+			continue;
+		for (i = 0; i < nchoices; i++)
+			if (!strcmp(g_array_index(choices, Choice, i).url, url))
+				break;
+		if (i == nchoices)
+			offer(*title ? title : url, url);
+	}
+	sqlite3_finalize(stmt);
+done:
+	sqlite3_close(db);
+	g_free(path);
 }
 
 /* Keep the DistroTube history format and limit menu reads to the tail. */
@@ -527,8 +987,10 @@ recent(const char *filter)
 	size_t n;
 	int i, j;
 
-	if (nchoices == (int)G_N_ELEMENTS(rows) ||
-	    !(fp = fopen(historyfile, "r")))
+	if (private)
+		return;
+	qhistory(filter);
+	if (!(fp = fopen(historyfile, "r")))
 		return;
 	if (fseek(fp, -65536L, SEEK_END) < 0)
 		rewind(fp);
@@ -537,8 +999,7 @@ recent(const char *filter)
 	fclose(fp);
 	buf[n] = '\0';
 	lines = g_strsplit(buf, "\n", -1);
-	for (i = (int)g_strv_length(lines) - 1; i >= 0 &&
-	    nchoices < (int)G_N_ELEMENTS(rows); i--) {
+	for (i = (int)g_strv_length(lines) - 1; i >= 0; i--) {
 		if (strlen(lines[i]) < 21 || lines[i][19] != ' ' ||
 		    !g_utf8_validate(lines[i], -1, NULL))
 			continue;
@@ -552,7 +1013,7 @@ recent(const char *filter)
 		if (title)
 			*title++ = '\0';
 		for (j = 0; j < nchoices; j++)
-			if (!strcmp(choices[j] + strlen(prefix), url))
+			if (!strcmp(g_array_index(choices, Choice, j).url, url))
 				break;
 		if (j == nchoices)
 			offer(title && *title ? title : url, url);
@@ -562,38 +1023,123 @@ recent(const char *filter)
 }
 
 static void
+tablist(const char *filter)
+{
+	GList *p;
+	Tab *t;
+	char index[16];
+	int i;
+
+	for (p = pages, i = 1; p; p = p->next, i++) {
+		t = p->data;
+		g_snprintf(index, sizeof(index), "%d", i);
+		if (!*filter || g_str_has_prefix(index, filter) ||
+		    g_str_match_string(filter, t->title, TRUE) ||
+		    g_str_match_string(filter, t->url, TRUE))
+			offer(index, *t->title ? t->title : t->url);
+	}
+}
+
+static void
+suggest(const char *text)
+{
+	static const Key verbs[] = {
+		{ "open", "Open a URL or search" },
+		{ "quickmark-load", "Open a quickmark" },
+		{ "quickmark-save", "Save this page as a quickmark" },
+		{ "quickmark-del", "Remove a Surf quickmark" },
+		{ "bookmark-load", "Open a bookmark" },
+		{ "bookmark-add", "Bookmark this page" },
+		{ "history", "Browse history" },
+		{ "tab-focus", "Switch tabs" },
+		{ "tab-move", "Move a tab" },
+		{ "incog", "Open a private window" },
+		{ "tor", "Open a Tor window" },
+		{ "i2p", "Open an I2P window" },
+		{ "js", "Toggle JavaScript for this site" },
+		{ "darkmode", "Toggle forced dark mode" },
+		{ "images", "Toggle images on this site" },
+		{ "readability", "Toggle reader mode" },
+		{ "mpv", "Play the page in mpv" },
+		{ "feeds", "Open feeds from this page" },
+		{ "rss", "Open RSS" },
+		{ "zotero", "Send this page to Zotero" },
+		{ "json", "Format JSON" },
+		{ "ext list", "List extensions" },
+		{ "ext add", "Register an unpacked extension" },
+		{ "ext enable", "Enable an extension at next launch" },
+		{ "ext disable", "Disable an extension at next launch" },
+		{ "ext remove", "Forget an extension" },
+		{ "session-save", "Save this session" },
+		{ "session-load", "Open saved tabs" },
+		{ "quit", "Close Surf" }
+	};
+	size_t i;
+
+	prefix = ":";
+	quick = 1;
+	gtk_label_set_text(GTK_LABEL(heading), "Commands");
+	for (i = 0; i < G_N_ELEMENTS(verbs); i++)
+		if (g_str_has_prefix(verbs[i].key, text))
+			offer(verbs[i].key, verbs[i].cmd);
+}
+
+static void
 changed(GtkEntry *e, void *data)
 {
 	const char *s, *arg;
-	int i;
 
 	if (cycling)
 		return;
-	for (i = 0; i < nchoices; i++) {
-		g_free(choices[i]);
-		gtk_widget_hide(rows[i]);
-		gtk_widget_set_name(rows[i], "row");
-	}
+	g_array_set_size(choices, 0);
+	g_clear_pointer(&filter, g_free);
+	first = 0;
 	nchoices = 0;
 	selected = -1;
 	s = gtk_entry_get_text(e);
 	quick = g_str_has_prefix(s, ":quickmark-load ") ||
 	    g_str_has_prefix(s, ":quickmark-del ");
-	if (quick || g_str_has_prefix(s, ":open ")) {
+	gtk_label_set_text(GTK_LABEL(heading), quick ? "Quickmarks" :
+	    g_str_has_prefix(s, ":tab-") ? "Tabs" :
+	    g_str_has_prefix(s, ":bookmark-") ? "Bookmarks" :
+	    g_str_has_prefix(s, ":history") ? "History" : "Open");
+	if (g_str_has_prefix(s, ":tab-select ") ||
+	    g_str_has_prefix(s, ":tab-focus ")) {
+		quick = 1;
+		prefix = ":tab-focus ";
+		tablist(strchr(s, ' ') + 1);
+	} else if (g_str_has_prefix(s, ":history ")) {
+		prefix = ":open ";
+		recent(strchr(s, ' ') + 1);
+	} else if (quick || g_str_has_prefix(s, ":open ") ||
+	    g_str_has_prefix(s, ":bookmark-load ")) {
 		arg = strchr(s, ' ') + 1;
-		if (g_str_has_prefix(arg, "-t "))
+		if (g_str_has_prefix(arg, "-t ") || g_str_has_prefix(arg, "-b "))
 			arg += 3;
 		prefix = g_strndup(s, arg - s);
-		marklist(arg, offer);
-		if (!quick) {
+		if (!private && (quick || g_str_has_prefix(s, ":open ")))
+			marklist(arg, offer);
+		if (!private && !quick)
 			bookmarklist(arg, offer);
+		if (g_str_has_prefix(s, ":open "))
 			recent(arg);
-		}
 		g_free(prefix);
+	} else if (*s == ':' && (!strchr(s, ' ') ||
+	    g_str_has_prefix(s, ":ext "))) {
+		suggest(s + 1);
 	} else if ((*s == '/' || *s == '?') && cur) {
 		find(s + 1, *s == '/', 0);
 	}
-	gtk_widget_set_visible(menu, nchoices > 0);
+	arg = strchr(s, ' ');
+	if (!arg && *s == ':')
+		filter = g_strdup(s + 1);
+	if (arg) {
+		arg++;
+		if (g_str_has_prefix(arg, "-t ") || g_str_has_prefix(arg, "-b "))
+			arg += 3;
+		filter = g_strdup(arg);
+	}
+	paintmenu();
 }
 
 static int
@@ -628,11 +1174,154 @@ entryfocus(void *data)
 	return G_SOURCE_REMOVE;
 }
 
+static char *cmdfile, *draft, *killbuf;
+static GQueue commands = G_QUEUE_INIT;
+static GList *cursor;
+
+static void
+remember(const char *s)
+{
+	char *line;
+
+	if (private || g_str_has_prefix(s, ":tor") ||
+	    g_str_has_prefix(s, ":i2p") || g_str_has_prefix(s, ":incog") ||
+	    g_str_has_prefix(s, ":open -p") || g_str_has_prefix(s, ":o -p"))
+		return;
+	if (!s[0] || !s[1] || !strchr(":/?", *s) ||
+	    strpbrk(s, "\r\n") || !g_strcmp0(commands.tail ?
+	    commands.tail->data : NULL, s))
+		return;
+	if (commands.length == 100)
+		g_free(g_queue_pop_head(&commands));
+	line = g_strdup(s);
+	g_queue_push_tail(&commands, line);
+}
+
+static void
+commandfile(int save)
+{
+	GString *out;
+	GList *p;
+	char **lines, *buf;
+	int i;
+
+	if (private)
+		return;
+	if (save) {
+		out = g_string_new(NULL);
+		for (p = commands.head; p; p = p->next)
+			g_string_append_printf(out, "%s\n", (char *)p->data);
+		g_file_set_contents_full(cmdfile, out->str, out->len,
+		    G_FILE_SET_CONTENTS_CONSISTENT, 0600, NULL);
+		g_string_free(out, TRUE);
+	} else if (g_file_get_contents(cmdfile, &buf, NULL, NULL)) {
+		lines = g_strsplit(buf, "\n", -1);
+		for (i = 0; lines[i]; i++)
+			if (g_utf8_validate(lines[i], -1, NULL))
+				remember(lines[i]);
+		g_strfreev(lines);
+		g_free(buf);
+	}
+}
+
+static void
+recall(int prev)
+{
+	GList *p;
+	const char *s;
+
+	if (!cursor) {
+		if (!prev)
+			return;
+		g_free(draft);
+		draft = g_strdup(gtk_entry_get_text(GTK_ENTRY(entry)));
+	}
+	for (p = !cursor ? commands.tail : prev ? cursor->prev : cursor->next;
+	    p; p = prev ? p->prev : p->next) {
+		s = p->data;
+		if (g_str_has_prefix(s, draft))
+			break;
+	}
+	if (prev && !p)
+		return;
+	cursor = p;
+	gtk_entry_set_text(GTK_ENTRY(entry), p ? p->data : draft);
+	gtk_editable_set_position(GTK_EDITABLE(entry), -1);
+}
+
+static int
+linekey(GdkEventKey *ev)
+{
+	GtkEditable *edit;
+	GtkMovementStep step;
+	const char *s, *p;
+	int key, pos, end, start, ctrl, alt, shift;
+
+	ctrl = ev->state & GDK_CONTROL_MASK;
+	shift = ev->state & GDK_SHIFT_MASK;
+	alt = ev->state & GDK_MOD1_MASK;
+	key = gdk_keyval_to_lower(ev->keyval);
+	if (!ctrl && !alt)
+		return 0;
+	edit = GTK_EDITABLE(entry);
+	s = gtk_entry_get_text(GTK_ENTRY(entry));
+	pos = gtk_editable_get_position(edit);
+	end = gtk_entry_get_text_length(GTK_ENTRY(entry));
+	start = *s && strchr(":/?", *s) ? 1 : 0;
+	if (ctrl && (key == GDK_KEY_p || key == GDK_KEY_n)) {
+		recall(key == GDK_KEY_p);
+	} else if (ctrl && (key == GDK_KEY_a || key == GDK_KEY_e)) {
+		gtk_editable_set_position(edit, key == GDK_KEY_a ? start : end);
+	} else if (key == GDK_KEY_b || key == GDK_KEY_f) {
+		step = alt ? GTK_MOVEMENT_WORDS : GTK_MOVEMENT_LOGICAL_POSITIONS;
+		g_signal_emit_by_name(entry, "move-cursor", step,
+		    key == GDK_KEY_b ? -1 : 1, FALSE);
+	} else if (ctrl && key == GDK_KEY_y && killbuf) {
+		gtk_editable_insert_text(edit, killbuf, -1, &pos);
+		gtk_editable_set_position(edit, pos);
+	} else if (ctrl && key == GDK_KEY_h) {
+		if (pos > start)
+			gtk_editable_delete_text(edit, pos - 1, pos);
+	} else if (ctrl && (key == GDK_KEY_u || key == GDK_KEY_k ||
+	    key == GDK_KEY_w)) {
+		if (key == GDK_KEY_k) {
+			start = pos;
+		} else {
+			end = pos;
+			if (key == GDK_KEY_w) {
+				p = g_utf8_offset_to_pointer(s, pos);
+				while (pos > start && p[-1] == ' ') {
+					p--;
+					pos--;
+				}
+				while (pos > start && p[-1] != ' ' &&
+				    (!shift || p[-1] != '/')) {
+					p = g_utf8_prev_char(p);
+					pos--;
+				}
+				start = pos;
+			}
+		}
+		if (start < end) {
+			g_free(killbuf);
+			killbuf = gtk_editable_get_chars(edit, start, end);
+			gtk_editable_delete_text(edit, start, end);
+		}
+	} else if (alt && (key == GDK_KEY_d || key == GDK_KEY_BackSpace)) {
+		g_signal_emit_by_name(entry, "delete-from-cursor",
+		    GTK_DELETE_WORD_ENDS, key == GDK_KEY_d ? 1 : -1);
+	} else {
+		return 0;
+	}
+	return 1;
+}
+
 static void
 prompt(const char *text)
 {
 	char *line;
 
+	cursor = NULL;
 	if (timeout) {
 		g_source_remove(timeout);
 		timeout = 0;
@@ -642,8 +1331,12 @@ prompt(const char *text)
 	gtk_widget_show_all(bar);
 	gtk_widget_grab_focus(entry);
 	g_idle_add(entryfocus, NULL);
-	line = !strcmp(text, ":open-current") ?
-	    g_strconcat(":open ", cur->url, NULL) : g_strdup(text);
+	if (g_str_has_prefix(text, ":open-current")) {
+		line = g_strconcat(":open", text + strlen(":open-current"),
+		    " ", cur->url, NULL);
+	} else {
+		line = g_strdup(text);
+	}
 	gtk_entry_set_text(GTK_ENTRY(entry), line);
 	gtk_editable_set_position(GTK_EDITABLE(entry), -1);
 	g_free(line);
@@ -653,21 +1346,47 @@ static gboolean
 editkey(GtkWidget *widget, GdkEventKey *event, void *data)
 {
 	char *s;
-	int dir, key, i;
+	int dir, key;
 
+	if (!gtk_widget_get_visible(entry))
+		return FALSE;
+	if (linekey(event))
+		return TRUE;
 	key = event->keyval;
-	if (key == GDK_KEY_Tab || key == GDK_KEY_ISO_Left_Tab ||
+	if (event->state & GDK_CONTROL_MASK) {
+		if ((key == GDK_KEY_c || key == GDK_KEY_C) && selected >= 0) {
+			gtk_clipboard_set_text(gtk_clipboard_get(key == GDK_KEY_C ?
+			    GDK_SELECTION_PRIMARY : GDK_SELECTION_CLIPBOARD),
+			    g_array_index(choices, Choice, selected).url, -1);
+			return TRUE;
+		}
+		if (key == GDK_KEY_bracketleft)
+			key = GDK_KEY_Escape;
+		else if (key == GDK_KEY_m || key == GDK_KEY_j)
+			key = GDK_KEY_Return;
+		else if (key == GDK_KEY_i)
+			key = GDK_KEY_Tab;
+	}
+	if (!nchoices && (key == GDK_KEY_Up || key == GDK_KEY_Down)) {
+		recall(key == GDK_KEY_Up);
+		return TRUE;
+	}
+	if (key == GDK_KEY_Page_Down || key == GDK_KEY_Page_Up ||
+	    key == GDK_KEY_Tab || key == GDK_KEY_ISO_Left_Tab ||
 	    key == GDK_KEY_Up || key == GDK_KEY_Down) {
 		if (!nchoices)
 			return TRUE;
 		dir = key == GDK_KEY_Tab || key == GDK_KEY_Down ? 1 : -1;
+		if (key == GDK_KEY_Page_Down || key == GDK_KEY_Page_Up)
+			dir = (key == GDK_KEY_Page_Down ? 1 : -1) *
+			    MIN(nchoices, (int)G_N_ELEMENTS(rows));
 		if (selected < 0 && dir < 0)
 			selected = 0;
 		selected = (selected + dir + nchoices) % nchoices;
-		for (i = 0; i < nchoices; i++)
-			gtk_widget_set_name(rows[i], i == selected ? "sel" : "row");
+		paintmenu();
 		cycling = 1;
-		gtk_entry_set_text(GTK_ENTRY(entry), choices[selected]);
+		gtk_entry_set_text(GTK_ENTRY(entry),
+		    g_array_index(choices, Choice, selected).text);
 		gtk_editable_set_position(GTK_EDITABLE(entry), -1);
 		cycling = 0;
 		return TRUE;
@@ -676,6 +1395,8 @@ editkey(GtkWidget *widget, GdkEventKey *event, void *data)
 	    key != GDK_KEY_KP_Enter)
 		return FALSE;
 	s = g_strdup(gtk_entry_get_text(GTK_ENTRY(entry)));
+	if (key != GDK_KEY_Escape)
+		remember(s);
 	gtk_widget_hide(bar);
 	gtk_widget_hide(entry);
 	gtk_widget_hide(menu);
@@ -704,6 +1425,8 @@ session(int save)
 	char *file, *data, **lines;
 	int i;
 
+	if (private)
+		return;
 	file = g_build_filename(g_get_user_config_dir(), "surf", "session", NULL);
 	if (save) {
 		buf = g_string_new(NULL);
@@ -737,9 +1460,40 @@ closeall(void)
 	if (quitting)
 		return;
 	quitting = 1;
+	restorejs();
 	session(1);
+	commandfile(1);
 	for (p = pages; p; p = p->next)
 		closetab(p->data);
+}
+
+const char *
+pinprogram(void)
+{
+	return private == TOR ? "tpin" : private == I2P ? "ipin" : "pin";
+}
+
+static void
+restorejs(void)
+{
+	cef_request_context_t *ctx;
+	cef_string_t url;
+	GHashTableIter iter;
+	void *key, *value;
+
+	if (!jsorigins)
+		return;
+	ctx = cef_request_context_get_global_context();
+	g_hash_table_iter_init(&iter, jsorigins);
+	while (g_hash_table_iter_next(&iter, &key, &value)) {
+		url = utf16(key);
+		ctx->set_content_setting(ctx, &url, &url,
+		    CEF_CONTENT_SETTING_TYPE_JAVASCRIPT, GPOINTER_TO_INT(value));
+		cef_string_clear(&url);
+	}
+	DROP(&ctx->base);
+	g_hash_table_unref(jsorigins);
+	jsorigins = NULL;
 }
 
 static void
@@ -748,43 +1502,300 @@ toggle(int js)
 	cef_request_context_t *ctx;
 	cef_string_t url;
 	cef_content_setting_types_t type;
-	int block;
+	int block, old;
+	GUri *parsed;
+	char *origin, *msg;
 
+	parsed = g_uri_parse(cur->url, G_URI_FLAGS_ENCODED, NULL);
+	if (!parsed || !g_uri_get_host(parsed) ||
+	    (strcmp(g_uri_get_scheme(parsed), "https") &&
+	    strcmp(g_uri_get_scheme(parsed), "http"))) {
+		if (parsed)
+			g_uri_unref(parsed);
+		message("Open a website to change site settings");
+		return;
+	}
+	origin = g_uri_join(G_URI_FLAGS_ENCODED, g_uri_get_scheme(parsed),
+	    NULL, g_uri_get_host(parsed), g_uri_get_port(parsed), "/", NULL, NULL);
+	g_uri_unref(parsed);
 	ctx = cur->host->get_request_context(cur->host);
 	type = js ? CEF_CONTENT_SETTING_TYPE_JAVASCRIPT :
 	    CEF_CONTENT_SETTING_TYPE_IMAGES;
-	url = utf16(cur->url);
-	block = ctx->get_content_setting(ctx, &url, &url, type) !=
-	    CEF_CONTENT_SETTING_VALUE_BLOCK;
+	url = utf16(origin);
+	old = ctx->get_content_setting(ctx, &url, &url, type);
+	if (js && !private) {
+		if (!jsorigins)
+			jsorigins = g_hash_table_new_full(g_str_hash, g_str_equal,
+			    g_free, NULL);
+		if (!g_hash_table_contains(jsorigins, origin))
+			g_hash_table_insert(jsorigins, g_strdup(origin),
+			    GINT_TO_POINTER(old == CEF_CONTENT_SETTING_VALUE_BLOCK ?
+			    old : CEF_CONTENT_SETTING_VALUE_DEFAULT));
+	}
+	block = old != CEF_CONTENT_SETTING_VALUE_BLOCK;
 	ctx->set_content_setting(ctx, &url, &url, type, block ?
 	    CEF_CONTENT_SETTING_VALUE_BLOCK : CEF_CONTENT_SETTING_VALUE_ALLOW);
 	cef_string_clear(&url);
 	DROP(&ctx->base);
+	msg = g_strdup_printf("%s %s for %s", js ? "JavaScript" : "Images",
+	    block ? "off" : "on", origin);
+	message(msg);
+	g_free(msg);
+	g_free(origin);
 	cur->browser->reload(cur->browser);
 }
 
 static void
 darkmode(void)
 {
-	cef_dictionary_value_t *args;
-	cef_string_t method, key;
+	GList *p;
+	Tab *t;
 
-	method = utf16("Emulation.setAutoDarkModeOverride");
-	key = utf16("enabled");
-	args = cef_dictionary_value_create();
-	cur->dark = !cur->dark;
-	args->set_bool(args, &key, cur->dark);
-	cur->host->execute_dev_tools_method(cur->host, 0, &method, args);
-
-	cef_string_clear(&method);
-	cef_string_clear(&key);
+	forced = !forced;
+	for (p = pages; p; p = p->next) {
+		t = p->data;
+		if (!t->closing)
+			emulate(t, "Emulation.setAutoDarkModeOverride",
+			    forced ? "{\"enabled\":true}" : "{}");
+	}
 }
 
 static void
 pasted(GtkClipboard *cb, const char *text, void *data)
 {
 	if (text && cur)
-		load(text, 0);
+		load(text, GPOINTER_TO_INT(data));
+}
+
+static void
+copytext(const char *text, int primary)
+{
+	GdkAtom atom;
+
+	atom = primary ? GDK_SELECTION_PRIMARY : GDK_SELECTION_CLIPBOARD;
+	gtk_clipboard_set_text(gtk_clipboard_get(atom), text, -1);
+	message(primary ? "Copied to primary selection" : "Copied");
+}
+
+static void
+yank(const char *arg)
+{
+	GUri *url;
+	char *value, *addr;
+	int primary;
+
+	primary = !strcmp(arg, "-s") || g_str_has_suffix(arg, " -s");
+	url = g_uri_parse(cur->url, G_URI_FLAGS_ENCODED, NULL);
+	addr = url ? g_uri_to_string_partial(url, G_URI_HIDE_USERINFO) :
+	    g_strdup(cur->url);
+	if (g_str_has_prefix(arg, "title"))
+		value = g_strdup(cur->title);
+	else if (g_str_has_prefix(arg, "domain") && url && g_uri_get_host(url))
+		value = g_uri_join(G_URI_FLAGS_ENCODED, g_uri_get_scheme(url),
+		    NULL, g_uri_get_host(url), g_uri_get_port(url), "", NULL, NULL);
+	else if (g_str_has_prefix(arg, "inline"))
+		value = g_strdup_printf("[%s](%s)", cur->title, addr);
+	else if (g_str_has_prefix(arg, "pretty-url"))
+		value = g_uri_unescape_string(addr, NULL);
+	else
+		value = NULL;
+	copytext(value && g_utf8_validate(value, -1, NULL) ? value : addr,
+	    primary);
+	if (url)
+		g_uri_unref(url);
+	g_free(value);
+	g_free(addr);
+}
+
+static void
+navigate(const char *arg)
+{
+	char *js;
+	int tab, prev;
+
+	tab = g_str_has_suffix(arg, " -t");
+	prev = g_str_has_prefix(arg, "prev");
+	if (prev || g_str_has_prefix(arg, "next")) {
+		js = g_strdup_printf("(()=>{const pat=/%s/i,"
+		    "a=document.querySelector('%s')||"
+		    "[...document.querySelectorAll('a[href],button')]"
+		    ".find(e=>pat.test(e.innerText.trim()));"
+		    "if(a&&a.href&&/^https?:/.test(a.href))%s;"
+		    "else if(a&&!a.href)a.click()})()",
+		    prev ? "^(prev(ious)?|back|older)\\b|^[<«←≪]+$" :
+		    "^(next|more|newer|continue)\\b|^[>»→≫]+$",
+		    prev ? "[rel~=prev],[rel~=previous],a.nav-prev" :
+		    "[rel~=next],a.nav-next",
+		    tab ? "open(a.href,'_blank','noopener')" :
+		    "location.assign(a.href)");
+	} else if (g_str_has_prefix(arg, "up") || !strcmp(arg, "strip")) {
+		js = g_strdup_printf("(()=>{const u=new URL(location.href);"
+		    "u.hash=u.search='';%s;%s})()",
+		    !strcmp(arg, "strip") ? "" :
+		    "if(u.pathname==='/')return;"
+		    "u.pathname=u.pathname.replace(/\\/[^/]+\\/?$/,'')",
+		    tab ? "open(u.href,'_blank','noopener')" :
+		    "location.assign(u.href)");
+	} else if (!strcmp(arg, "increment") || !strcmp(arg, "decrement")) {
+		js = g_strdup_printf("(()=>{const u=new URL(location.href);"
+		    "for(const k of ['search','pathname']){"
+		    "const s=u[k],m=[...s.matchAll(/%%[\\da-f]{2}|\\d+/gi)]"
+		    ".filter(v=>v[0][0]!=='%%').pop();if(!m)continue;"
+		    "const n=BigInt(m[0])%s;if(n<0n)return;"
+		    "u[k]=s.slice(0,m.index)+String(n).padStart("
+		    "m[0].startsWith('0')?m[0].length:0,'0')+"
+		    "s.slice(m.index+m[0].length);location.assign(u.href);"
+		    "return}})()", *arg == 'i' ? "+1n" : "-1n");
+	} else {
+		message("Unknown navigation");
+		return;
+	}
+	script(js);
+	g_free(js);
+}
+
+static void
+saveurl(const char *url)
+{
+	cef_string_t addr;
+
+	addr = utf16(url);
+	cur->host->start_download(cur->host, &addr);
+	cef_string_clear(&addr);
+}
+
+/* Only the two explicitly bound local helpers may return input actions.
+ * Discard replies after a navigation, focus change or tab switch. */
+static void
+wipe(char *s, size_t n)
+{
+	volatile char *p = s;
+
+	while (n--)
+		*p++ = 0;
+}
+
+typedef struct {
+	unsigned int generation;
+	int proton;
+} Fill;
+
+static int
+mainfocus(void)
+{
+	cef_frame_t *f;
+	int ok;
+
+	if (!cur || cur->closing || gtk_widget_get_visible(entry) ||
+	    !g_str_has_prefix(cur->url, "https://"))
+		return 0;
+	f = cur->browser->get_focused_frame(cur->browser);
+	if (!f)
+		return 0;
+	ok = f->is_main(f);
+	DROP(f);
+	return ok;
+}
+
+static void
+literalkey(const char *arg)
+{
+	cef_key_event_t ev = { 0 };
+	cef_browser_host_t *h;
+	gunichar ch;
+
+	h = cur->host;
+	ev.size = sizeof(ev);
+	if (!strcmp(arg, "<Tab>")) {
+		ev.windows_key_code = 9;
+		ev.native_key_code = XKeysymToKeycode(display, XK_Tab);
+		ev.type = KEYEVENT_RAWKEYDOWN;
+		h->send_key_event(h, &ev);
+		ev.type = KEYEVENT_KEYUP;
+		h->send_key_event(h, &ev);
+		return;
+	}
+	if (!strcmp(arg, "\" \""))
+		ch = ' ';
+	else if (*arg == '\\' && arg[1] && !*g_utf8_next_char(arg + 1))
+		ch = g_utf8_get_char(arg + 1);
+	else
+		return;
+	if (ch < 32 || ch > 65535)
+		return;
+	ev.type = KEYEVENT_CHAR;
+	ev.character = ev.unmodified_character = ch;
+	ev.windows_key_code = ch;
+	h->send_key_event(h, &ev);
+}
+
+static void
+filled(GObject *obj, GAsyncResult *res, void *data)
+{
+	Fill *fill = data;
+	GSubprocess *proc;
+	char *line, *next, *out = NULL;
+	size_t n;
+
+	proc = G_SUBPROCESS(obj);
+	if (!g_subprocess_communicate_utf8_finish(proc, res, &out, NULL, NULL) ||
+	    !g_subprocess_get_successful(proc)) {
+		message("Password helper cancelled or unavailable");
+	} else if (out && fill->generation == generation && mainfocus()) {
+		for (line = out; line && *line; line = next) {
+			next = strchr(line, '\n');
+			if (next)
+				*next++ = '\0';
+			n = strlen(line);
+			if (fill->proton && g_str_has_prefix(line, "jseval -q "))
+				script(line + 10);
+			else if (!fill->proton && g_str_has_prefix(line, "fake-key "))
+				literalkey(line + 9);
+			else if (!strcmp(line, "mode-enter insert"))
+				command("insert");
+			wipe(line, n);
+		}
+	} else {
+		message("Fill cancelled after page change");
+	}
+	if (out)
+		wipe(out, strlen(out));
+	g_free(out);
+	g_free(fill);
+}
+
+static void
+fillform(int proton, int otp)
+{
+	GSubprocessLauncher *launcher;
+	GSubprocess *proc;
+	Fill *fill;
+	char *path;
+
+	if (!mainfocus()) {
+		message("Select an HTTPS page in the main frame");
+		return;
+	}
+	path = proton ? g_build_filename(g_get_user_config_dir(), "qutebrowser",
+	    "userscripts", "pp", NULL) :
+	    g_strdup("/usr/share/qutebrowser/userscripts/qute-pass");
+	launcher = g_subprocess_launcher_new(G_SUBPROCESS_FLAGS_STDOUT_PIPE |
+	    G_SUBPROCESS_FLAGS_STDERR_SILENCE);
+	g_subprocess_launcher_setenv(launcher, "QUTE_URL", cur->url, TRUE);
+	g_subprocess_launcher_setenv(launcher, "QUTE_FIFO", "/dev/stdout", TRUE);
+	proc = g_subprocess_launcher_spawn(launcher, NULL, path,
+	    otp ? "totp" : NULL, NULL);
+	g_object_unref(launcher);
+	g_free(path);
+	if (!proc) {
+		message("Cannot start password helper");
+		return;
+	}
+	fill = g_new0(Fill, 1);
+	fill->generation = ++generation;
+	fill->proton = proton;
+	g_subprocess_communicate_utf8_async(proc, NULL, NULL, filled, fill);
+	g_object_unref(proc);
 }
 
 void
@@ -795,6 +1806,8 @@ command(const char *text)
 		{ "down", "scrollBy(0,innerHeight/10)" },
 		{ "left", "scrollBy(-innerWidth/10,0)" },
 		{ "right", "scrollBy(innerWidth/10,0)" },
+		{ "full-up", "scrollBy(0,-innerHeight)" },
+		{ "full-down", "scrollBy(0,innerHeight)" },
 		{ "pageup", "scrollBy(0,-innerHeight/2)" },
 		{ "pagedown", "scrollBy(0,innerHeight/2)" },
 		{ "top", "scrollTo(0,0)" },
@@ -805,10 +1818,10 @@ command(const char *text)
 	cef_window_info_t info = { 0 };
 	cef_browser_settings_t settings = { 0 };
 	const char *arg;
-	char *cmd, *s;
+	char *cmd, *s, *end;
 	double zoom;
 	size_t i;
-	int tab;
+	int tab, bg, primary;
 
 	if (!cur || cur->closing || !*text)
 		return;
@@ -827,9 +1840,27 @@ command(const char *text)
 	arg = text + strlen(cmd);
 	arg += strspn(arg, " ");
 	tab = !strcmp(arg, "-t") || g_str_has_prefix(arg, "-t ");
+	bg = !strcmp(arg, "-b") || g_str_has_prefix(arg, "-b ");
 #define IS(x) (!strcmp(cmd, x))
-	if (IS("open") || IS("o") || IS("tabnew")) {
-		load(tab ? arg + 2 : arg, tab || IS("tabnew"));
+	if (IS("incog") || IS("tor") || IS("i2p")) {
+		openwindow(cmd, arg);
+	} else if ((IS("open") || IS("o")) &&
+	    (!strcmp(arg, "-p") || g_str_has_prefix(arg, "-p "))) {
+		openwindow("incog", arg + 2);
+	} else if (private && (g_str_has_prefix(cmd, "quickmark-") ||
+	    g_str_has_prefix(cmd, "bookmark-") || IS("history") ||
+	    IS("go") || IS("ext") || IS("extensions") || IS("w") ||
+	    IS("session-save") || IS("session-load"))) {
+		message("Unavailable in private windows");
+	} else if (proxied && (IS("mpv") || IS("zotero") || IS("rss") ||
+	    IS("hint-image") || IS("hint-download") || IS("hint-zotero"))) {
+		message("External network actions are off in proxy windows");
+	} else if (IS("open") || IS("o") || IS("tabnew") || IS("bookmark-load")) {
+		if (tab || bg)
+			arg += 2 + strspn(arg + 2, " ");
+		load(arg, bg ? 2 : tab || IS("tabnew"));
+	} else if (IS("history") || IS("bookmark-list")) {
+		prompt(IS("history") ? ":history " : ":bookmark-load ");
 	} else if (IS("quickmark-load") || IS("go")) {
 		s = markget(tab && arg[2] ? arg + 3 : arg);
 		if (s)
@@ -853,37 +1884,84 @@ command(const char *text)
 		b->go_back(b);
 	} else if (IS("forward")) {
 		b->go_forward(b);
-	} else if (IS("reload")) {
+	} else if (IS("navigate")) {
+		navigate(arg);
+	} else if (IS("download")) {
+		saveurl(cur->url);
+	} else if (IS("view-source")) {
+		s = g_strconcat("view-source:", cur->url, NULL);
+		newtab(s, 0);
+		g_free(s);
+	} else if (IS("reload") && strcmp(arg, "-f")) {
 		b->reload(b);
-	} else if (IS("reload!")) {
+	} else if (IS("reload!") || IS("reload")) {
 		b->reload_ignore_cache(b);
 	} else if (IS("stop")) {
 		b->stop_load(b);
 	} else if (IS("tab-next") || IS("tab-prev")) {
-		cycle(IS("tab-next"));
+		tabpos(IS("tab-next") ? "+" : "-", 0);
+	} else if (IS("tab-focus") || IS("tab-select") || IS("tab-move")) {
+		tabpos(arg, IS("tab-move"));
+	} else if (IS("tab-only")) {
+		onlytab();
+	} else if (IS("tab-clone")) {
+		newtab(cur->url, 0);
+	} else if (IS("tab-pin")) {
+		cur->pinned = !cur->pinned;
+		tabpos(cur->pinned ? "start" : "end", 1);
+		message(cur->pinned ? "Tab pinned" : "Tab unpinned");
+	} else if (IS("home")) {
+		load("about:blank", 0);
+	} else if (IS("tab-mute")) {
+		h->set_audio_muted(h, !h->is_audio_muted(h));
 	} else if (IS("tab-close")) {
-		if (pages->next)
-			closetab(cur);
-		else
+		if (pages->next) {
+			Tab *old;
+
+			old = cur;
+			if (!strcmp(arg, "-o") && pages->data != cur)
+				tabpos("-", 0);
+			closetab(old);
+		} else {
 			closeall();
+		}
 	} else if (IS("undo") && lastclosed) {
 		load(lastclosed, 1);
 	} else if (IS("insert")) {
 		insert = 1;
 		refresh();
-	} else if (IS("prev") || IS("next")) {
-		find(lastfind, IS("next") ? findforward : !findforward, 1);
-	} else if (IS("zoom-in") || IS("zoom-out") || IS("zoom-reset")) {
+	} else if (IS("focus-input")) {
+		script("(()=>{for(const e of document.querySelectorAll("
+		    "'input:not([type=hidden]),textarea,[contenteditable]'))"
+		    "if(e.offsetWidth&&!e.disabled&&!e.readOnly){"
+		    "e.focus();break}})()");
+	} else if (IS("passthrough")) {
+		passthrough = 1;
+		refresh();
+	} else if (IS("search")) {
+		find(arg, 1, 0);
+	} else if (IS("prev") || IS("next") ||
+	    IS("search-next") || IS("search-prev")) {
+		find(lastfind, IS("next") || IS("search-next") ?
+		    findforward : !findforward, 1);
+	} else if (IS("zoom") && *arg) {
+		zoom = g_ascii_strtod(arg, &end);
+		if ((!*end || !strcmp(end, "%")) && zoom >= 25 && zoom <= 500)
+			h->set_zoom_level(h, log(zoom / 100) / log(1.2));
+		else
+			message("Zoom must be between 25% and 500%");
+	} else if (IS("zoom-in") || IS("zoom-out") || IS("zoom-reset") ||
+	    IS("zoom")) {
 		zoom = h->get_zoom_level(h);
-		h->set_zoom_level(h, IS("zoom-reset") ? 0 :
+		h->set_zoom_level(h, IS("zoom-reset") || IS("zoom") ? 0 :
 		    zoom + (IS("zoom-in") ? 1 : -1));
 	} else if (IS("yank")) {
-		gtk_clipboard_set_text(gtk_clipboard_get(GDK_SELECTION_CLIPBOARD),
-		    cur->url, -1);
-		message("URL copied");
+		yank(arg);
 	} else if (IS("paste")) {
-		gtk_clipboard_request_text(gtk_clipboard_get(GDK_SELECTION_CLIPBOARD),
-		    pasted, NULL);
+		primary = !strcmp(arg, "-s") || g_str_has_suffix(arg, " -s");
+		gtk_clipboard_request_text(gtk_clipboard_get(primary ?
+		    GDK_SELECTION_PRIMARY : GDK_SELECTION_CLIPBOARD),
+		    pasted, GINT_TO_POINTER(tab));
 	} else if (IS("print")) {
 		h->print(h);
 	} else if (IS("style-toggle")) {
@@ -893,6 +1971,8 @@ command(const char *text)
 		info.size = sizeof(info);
 		settings.size = sizeof(settings);
 		h->show_dev_tools(h, &info, NULL, &settings, NULL);
+	} else if (IS("pass") || IS("pp")) {
+		fillform(IS("pp"), !strcmp(arg, "totp"));
 	} else if (IS("darkmode")) {
 		darkmode();
 	} else if (IS("js") || IS("images")) {
@@ -908,14 +1988,51 @@ command(const char *text)
 		closeall();
 	} else if (IS("w") || IS("session-save") || IS("session-load")) {
 		session(!IS("session-load"));
-	} else if (IS("hint") || IS("hint-download") || IS("hint-image") ||
-	    IS("hint-zotero")) {
+	} else if (IS("hint") || g_str_has_prefix(cmd, "hint-")) {
 		hint(cmd, 0);
 	} else if (!action(text, cur->url, cur->title)) {
 		message("Unknown command");
 	}
 #undef IS
 	g_free(cmd);
+}
+
+static void
+counted(const char *cmd, int n)
+{
+	char *s;
+	int pos, total;
+
+	if (!n) {
+		command(cmd);
+		return;
+	}
+	if (!strcmp(cmd, "top") || !strcmp(cmd, "bottom")) {
+		s = g_strdup_printf("scrollTo(0,(document.scrollingElement."
+		    "scrollHeight-innerHeight)*%d/100)", MIN(n, 100));
+		script(s);
+		g_free(s);
+	} else if (!strcmp(cmd, "tab-next") || !strcmp(cmd, "tab-prev")) {
+		pos = g_list_index(pages, cur);
+		total = g_list_length(pages);
+		n = (n % total) * (!strcmp(cmd, "tab-next") ? 1 : -1);
+		selecttab(g_list_nth_data(pages, (pos + total + n) % total));
+	} else if (!strcmp(cmd, ":tab-focus ") || !strcmp(cmd, ":tab-select ")) {
+		s = g_strdup_printf("tab-focus %d", n);
+		command(s);
+		g_free(s);
+	} else if (!strcmp(cmd, "zoom")) {
+		s = g_strdup_printf("zoom %d", n);
+		command(s);
+		g_free(s);
+	} else if (!strcmp(cmd, "down") || !strcmp(cmd, "up")) {
+		s = g_strdup_printf("scrollBy(0,innerHeight*%d/10)",
+		    !strcmp(cmd, "down") ? n : -n);
+		script(s);
+		g_free(s);
+	} else {
+		command(cmd);
+	}
 }
 
 static int
@@ -925,7 +2042,7 @@ keyevent(cef_keyboard_handler_t *self, cef_browser_t *browser,
 	const char *cmd;
 	KeySym key;
 	size_t len;
-	int ctrl, shift;
+	int ctrl, shift, n;
 
 	DROP(browser);
 	if (gtk_widget_get_visible(entry))
@@ -935,12 +2052,47 @@ keyevent(cef_keyboard_handler_t *self, cef_browser_t *browser,
 	ctrl = !!(ev->modifiers & EVENTFLAG_CONTROL_DOWN);
 	shift = !!(ev->modifiers & EVENTFLAG_SHIFT_DOWN);
 	key = XkbKeycodeToKeysym(display, ev->native_key_code, 0, shift);
+	if (passthrough) {
+		if (!shift || key != XK_Escape)
+			return 0;
+		passthrough = 0;
+		refresh();
+		return 1;
+	}
+	if (ctrl && key == XK_bracketleft)
+		key = XK_Escape;
+	if (ev->modifiers & EVENTFLAG_ALT_DOWN) {
+		if (ctrl && key == XK_p) {
+			command("print");
+		} else if (key >= XK_1 && key <= XK_9) {
+			chord[0] = key;
+			chord[1] = '\0';
+			tabpos(key == XK_9 ? "-1" : chord, 0);
+		} else if (key == XK_m) {
+			command("tab-mute");
+		} else {
+			return 0;
+		}
+		chord[0] = count = 0;
+		return 1;
+	}
+	if (key == XK_F5 || (ctrl && (key == XK_Page_Up ||
+	    key == XK_Page_Down || key == XK_Tab))) {
+		chord[0] = count = 0;
+		if (key == XK_F5)
+			command(ctrl ? "reload!" : "reload");
+		else if (key == XK_Tab)
+			command("tab-focus last");
+		else
+			command(key == XK_Page_Up ? "tab-prev" : "tab-next");
+		return 1;
+	}
 	if (ctrl && (key == XK_c) && !ev->focus_on_editable_field) {
 		command("stop");
 		return 1;
 	}
 	if (key == XK_Escape) {
-		chord[0] = insert = 0;
+		chord[0] = count = insert = 0;
 		if (hinting)
 			hint(NULL, 27);
 		else {
@@ -974,20 +2126,29 @@ keyevent(cef_keyboard_handler_t *self, cef_browser_t *browser,
 		return 0;
 	if (ctrl && ev->focus_on_editable_field && strchr("acvxzy", key))
 		return 0;
+	if (!ctrl && !chord[0] && key >= XK_0 && key <= XK_9 &&
+	    (count || key != XK_0)) {
+		count = MIN(count * 10 + (int)(key - XK_0), 9999);
+		return 1;
+	}
 	len = ctrl ? 0 : strlen(chord);
 	if (len >= sizeof(chord) - 1)
 		len = 0;
 	chord[len++] = key;
 	chord[len] = '\0';
 	cmd = binding(chord, ctrl);
+	n = count;
 	if (!cmd || *cmd)
-		chord[0] = '\0';
+		chord[0] = count = 0;
 	if (cmd && *cmd)
-		command(cmd);
+		counted(cmd, n);
 	return cmd != NULL;
 }
 
-enum { CLICK = 1, IMAGE, DOWNLOAD, ZOTERO };
+enum {
+	CLICK = 1, IMAGE, DOWNLOAD, ZOTERO, TAB, BG, YANK, PRIMARY, FILL,
+	FILLTAB, IMG, IMGTAB, SAVE, INPUT
+};
 
 static void
 hintresult(cef_dev_tools_message_observer_t *self, cef_browser_t *browser,
@@ -1041,6 +2202,19 @@ hintresult(cef_dev_tools_message_observer_t *self, cef_browser_t *browser,
 		load(target, 1);
 		g_free(target);
 		g_free(escaped);
+	} else if (t->mode == YANK || t->mode == PRIMARY) {
+		copytext(url, t->mode == PRIMARY);
+	} else if (t->mode == TAB || t->mode == BG || t->mode == IMGTAB) {
+		load(url, t->mode == BG ? 2 : 1);
+	} else if (t->mode == IMG) {
+		load(url, 0);
+	} else if (t->mode == FILL || t->mode == FILLTAB) {
+		target = g_strconcat(t->mode == FILL ? ":open " :
+		    ":open -t ", url, NULL);
+		prompt(target);
+		g_free(target);
+	} else if (t->mode == SAVE) {
+		saveurl(url);
 	} else if (t->mode == ZOTERO) {
 		action("zotero-link", url, "");
 	} else if (t->mode == DOWNLOAD) {
@@ -1064,23 +2238,43 @@ hint(const char *mode, int key)
 	char *js;
 
 	if (mode) {
-		hinting = !strcmp(mode, "hint-image") ? IMAGE :
-		    !strcmp(mode, "hint-zotero") ? ZOTERO :
-		    !strcmp(mode, "hint-download") ? DOWNLOAD : CLICK;
-		selector = hinting == CLICK ? "a[href],button,input,textarea,"
-		    "select,[role=button]" : hinting == IMAGE ? "img" : "a[href]";
+		static const char *hintmodes[] = {
+			"", "hint", "hint-image", "hint-download", "hint-zotero",
+			"hint-tab", "hint-bg", "hint-yank", "hint-primary",
+			"hint-fill", "hint-fill-tab", "hint-img", "hint-img-tab",
+			"hint-save", "hint-input"
+		};
+		size_t i;
+
+		for (i = 1; i < G_N_ELEMENTS(hintmodes); i++)
+			if (!strcmp(mode, hintmodes[i]))
+				break;
+		if (i == G_N_ELEMENTS(hintmodes)) {
+			message("Unknown hint mode");
+			return;
+		}
+		hinting = i;
+		if (hinting == CLICK)
+			selector = "a[href],button,input,textarea,select,[role=button]";
+		else if (hinting == INPUT)
+			selector = "input:not([type=hidden]),textarea,[contenteditable]";
+		else if (hinting == IMG || hinting == IMGTAB || hinting == IMAGE)
+			selector = "img";
+		else
+			selector = "a[href]";
 		js = g_strdup_printf("(()=>{let n=0;window.surfHints=[];"
 		    "for(const a of document.querySelectorAll('%s')){"
 		    "let r=a.getBoundingClientRect();if(!r.width||!r.height||"
 		    "r.top<0||r.top>=innerHeight||r.left<0||r.left>=innerWidth)"
 		    "continue;let e=document.createElement('span');"
 		    "e.style.cssText='position:fixed;z-index:2147483647;"
-		    "background:#ffedb9;color:#191918;border:1px solid #825b06;"
+		    "background:%s;color:%s;border:1px solid %s;"
 		    "font:bold 13px monospace;padding:1px 3px;pointer-events:none;"
 		    "left:'+r.left+'px;top:'+r.top+'px';"
 		    "e.textContent=String.fromCharCode(97+n++);"
 		    "document.documentElement.append(e);surfHints.push([a,e]);"
-		    "if(n===26)break}})()", selector);
+		    "if(n===26)break}})()", selector, private ? "#2a2618" : dark ? "#493c20" : "#ffedb9",
+		    dark ? "#f1f1f1" : "#191918", dark ? "#edc470" : "#825b06");
 		script(js);
 		g_free(js);
 		return;
@@ -1089,8 +2283,9 @@ hint(const char *mode, int key)
 	    "h.forEach(p=>p[1].remove());let a=h[%d]?.[0];"
 	    "delete window.surfHints;if(!a)return '';"
 	    "%s})()", key - 'a', hinting == CLICK ?
-	    "a.focus();a.click()" : "return a.currentSrc||a.href||''");
-	if (hinting == CLICK || key == 27) {
+	    "a.focus();a.click()" : hinting == INPUT ? "a.focus()" :
+	    "return a.currentSrc||a.href||''");
+	if (hinting == CLICK || hinting == INPUT || key == 27) {
 		script(js);
 	} else {
 		host = cur->host;
@@ -1140,7 +2335,7 @@ download(cef_download_handler_t *self, cef_browser_t *browser,
 static gboolean
 opentab(void *data)
 {
-	newtab(data);
+	newtab(data, 0);
 	return G_SOURCE_REMOVE;
 }
 
@@ -1210,7 +2405,6 @@ label(GtkWidget *box)
 static void
 window(Window embed)
 {
-	GtkCssProvider *css;
 	GdkWindow *w;
 	GtkWidget *box;
 	size_t i;
@@ -1230,8 +2424,19 @@ window(Window embed)
 	status = label(box);
 	menu = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
 	gtk_box_pack_start(GTK_BOX(box), menu, FALSE, FALSE, 0);
-	for (i = 0; i < G_N_ELEMENTS(rows); i++)
-		rows[i] = label(menu);
+	heading = label(menu);
+	choices = g_array_new(FALSE, FALSE, sizeof(Choice));
+	g_array_set_clear_func(choices, freechoice);
+	for (i = 0; i < G_N_ELEMENTS(rows); i++) {
+		rows[i] = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+		gtk_box_pack_start(GTK_BOX(menu), rows[i], FALSE, FALSE, 0);
+		names[i] = label(rows[i]);
+		gtk_label_set_width_chars(GTK_LABEL(names[i]), 40);
+		gtk_label_set_max_width_chars(GTK_LABEL(names[i]), 40);
+		urls[i] = label(rows[i]);
+		gtk_box_set_child_packing(GTK_BOX(rows[i]), urls[i], TRUE,
+		    TRUE, 0, GTK_PACK_START);
+	}
 	bar = gtk_event_box_new();
 	gtk_widget_add_events(bar, GDK_KEY_PRESS_MASK | GDK_KEY_RELEASE_MASK);
 	g_signal_connect(bar, "key-press-event", G_CALLBACK(forwardkey), NULL);
@@ -1240,17 +2445,7 @@ window(Window embed)
 	gtk_container_add(GTK_CONTAINER(bar), entry);
 	g_signal_connect(entry, "key-press-event", G_CALLBACK(editkey), NULL);
 	g_signal_connect(entry, "changed", G_CALLBACK(changed), NULL);
-	css = gtk_css_provider_new();
-	gtk_css_provider_load_from_data(css,
-	    "label, entry { font: 14px monospace; padding: 4px 9px; "
-	    "color: @theme_text_color; background: @theme_base_color; "
-	    "border-radius: 0; border: none; box-shadow: none; min-height: 20px; }"
-	    "#sel { background: @theme_selected_bg_color; "
-	    "color: @theme_selected_fg_color; }"
-	    "entry { border-top: 1px solid @borders; }", -1, NULL);
-	gtk_style_context_add_provider_for_screen(gtk_widget_get_screen(win),
-	    GTK_STYLE_PROVIDER(css), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
-	g_object_unref(css);
+	watchtheme();
 	gtk_widget_show(stack);
 	gtk_widget_show(box);
 	gtk_widget_show(win);
@@ -1266,25 +2461,87 @@ window(Window embed)
 
 /* The block list is immutable while Chromium's IO thread is running. */
 static void
-blocklist(void)
+blockfile(char *file)
 {
-	char *file, *buf, **hosts, **p;
+	char *buf, *next, *p;
 
-	file = g_build_filename(g_get_user_config_dir(), "surf", "adblock", NULL);
 	if (g_file_get_contents(file, &buf, NULL, NULL)) {
-		blocked = g_hash_table_new_full(g_str_hash, g_str_equal,
+		if (!blocked)
+			blocked = g_hash_table_new_full(g_str_hash, g_str_equal,
 		    g_free, NULL);
-		hosts = g_strsplit(buf, "\n", -1);
-		for (p = hosts; *p; p++) {
-			g_strstrip(*p);
-			if (**p && **p != '#' && !strpbrk(*p, " \t"))
-				g_hash_table_add(blocked, g_ascii_strdown(*p, -1));
+		for (p = buf; p && *p; p = next) {
+			next = strchr(p, '\n');
+			if (next)
+				*next++ = '\0';
+			g_strstrip(p);
+			if (*p && *p != '#' && !strpbrk(p, " \t") &&
+			    !g_hash_table_contains(blocked, p))
+				g_hash_table_add(blocked, g_ascii_strdown(p, -1));
 		}
-		g_strfreev(hosts);
 		g_free(buf);
 	}
 	g_free(file);
 }
+
+static const char *
+siteagent(const char *host)
+{
+	if (!strcmp(host, "accounts.google.com") ||
+	    !strcmp(host, "docs.google.com") || !strcmp(host, "drive.google.com"))
+		return "Mozilla/5.0 (X11; Linux x86_64; rv:149.0) "
+		    "Gecko/20100101 Firefox/149.0";
+	if (!strcmp(host, "slack.com") || g_str_has_suffix(host, ".slack.com"))
+		return "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+		    "(KHTML, like Gecko) Chrome/99 Safari/537.36";
+	if (!strcmp(host, "chatgpt.com") || !strcmp(host, "openai.com") ||
+	    g_str_has_suffix(host, ".openai.com"))
+		return "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+		    "(KHTML, like Gecko) Chrome/134.0.6998.208 Safari/537.36";
+	return NULL;
+}
+
+static cef_return_value_t
+headers(cef_resource_request_handler_t *self, cef_browser_t *browser,
+    cef_frame_t *frame, cef_request_t *request, cef_callback_t *callback)
+{
+	cef_string_userfree_t addr;
+	cef_string_t key, value;
+	const char *agent = NULL;
+	char *url;
+	GUri *parsed;
+
+	if (browser)
+		DROP(browser);
+	if (frame)
+		DROP(frame);
+	DROP(callback);
+	if (!private) {
+		addr = request->get_url(request);
+		url = utf8(addr);
+		cef_string_userfree_free(addr);
+		parsed = g_uri_parse(url, G_URI_FLAGS_ENCODED, NULL);
+		g_free(url);
+		if (parsed && g_uri_get_host(parsed) &&
+		    !strcmp(g_uri_get_scheme(parsed), "https"))
+			agent = siteagent(g_uri_get_host(parsed));
+		if (parsed)
+			g_uri_unref(parsed);
+	}
+	if (private || agent) {
+		key = utf16(private ? "Sec-GPC" : "User-Agent");
+		value = utf16(private ? "1" : agent);
+		request->set_header_by_name(request, &key, &value, 1);
+		cef_string_clear(&key);
+		cef_string_clear(&value);
+	}
+	DROP(request);
+	return RV_CONTINUE;
+}
+
+static cef_resource_request_handler_t filterhandler = {
+	.base = BASE(cef_resource_request_handler_t),
+	.on_before_resource_load = headers
+};
 
 static cef_resource_request_handler_t *
 resource(cef_request_handler_t *self, cef_browser_t *browser,
@@ -1295,11 +2552,16 @@ resource(cef_request_handler_t *self, cef_browser_t *browser,
 	const char *host;
 	GUri *parsed;
 	char *url;
+	int modify;
 
 	if (browser)
 		DROP(browser);
 	if (frame)
 		DROP(frame);
+	if (private && !blocked) {
+		DROP(request);
+		return &filterhandler;
+	}
 	value = request->get_url(request);
 	DROP(request);
 	url = utf8(value);
@@ -1309,7 +2571,8 @@ resource(cef_request_handler_t *self, cef_browser_t *browser,
 	if (!parsed)
 		return NULL;
 	host = g_uri_get_host(parsed);
-	while (host && *host) {
+	modify = private || (!customagent && host && siteagent(host));
+	while (blocked && host && *host) {
 		if (g_hash_table_contains(blocked, host)) {
 			*disable = 1;
 			break;
@@ -1319,7 +2582,7 @@ resource(cef_request_handler_t *self, cef_browser_t *browser,
 			host++;
 	}
 	g_uri_unref(parsed);
-	return NULL;
+	return modify && !*disable ? &filterhandler : NULL;
 }
 
 static void
@@ -1366,15 +2629,24 @@ loaded(cef_load_handler_t *self, cef_browser_t *browser, cef_frame_t *frame,
 	DROP(browser);
 	if (!t || !frame->is_main(frame))
 		goto done;
+	if (!strcmp(t->url, "about:blank"))
+		blank(frame);
 	parsed = g_uri_parse(t->url, G_URI_FLAGS_ENCODED, NULL);
 	if (!parsed)
 		goto done;
 	host = g_uri_get_host(parsed);
 	if (host && (!strcmp(g_uri_get_scheme(parsed), "https") ||
 	    !strcmp(g_uri_get_scheme(parsed), "http"))) {
+		if (private) {
+			if (styles && sheet)
+				runjs(frame, sheet);
+			goto done;
+		}
 		if (statuscode >= 200 && statuscode < 400)
 			history(t);
 		inject(frame, scriptfile, 0);
+		if (styles && sheet)
+			runjs(frame, sheet);
 		if (stylefile && styles)
 			inject(frame, stylefile, 1);
 		for (i = 0; styles && !stylefile && i < G_N_ELEMENTS(sites); i++) {
@@ -1394,6 +2666,14 @@ loaded(cef_load_handler_t *self, cef_browser_t *browser, cef_frame_t *frame,
 			    "qutebrowser", "greasemonkey", "yt-ads.js", NULL);
 			inject(frame, path, 0);
 			g_free(path);
+			if (!strcmp(host, "www.youtube.com") ||
+			    !strcmp(host, "youtube.com")) {
+				path = g_build_filename(g_get_user_data_dir(),
+				    "qutebrowser", "greasemonkey",
+				    "youtube-minimal.user.js", NULL);
+				inject(frame, path, 0);
+				g_free(path);
+			}
 		}
 	}
 	g_uri_unref(parsed);
@@ -1402,29 +2682,183 @@ done:
 }
 
 static void
+option(cef_command_line_t *cmd, const char *name, const char *value)
+{
+	cef_string_t k, v;
+
+	k = utf16(name);
+	if (value) {
+		v = utf16(value);
+		cmd->append_switch_with_value(cmd, &k, &v);
+		cef_string_clear(&v);
+	} else {
+		cmd->append_switch(cmd, &k);
+	}
+	cef_string_clear(&k);
+}
+
+static void
 switches(cef_app_t *self, const cef_string_t *type, cef_command_line_t *cmd)
 {
-	cef_string_t key, val;
 	char *paths;
 
-	if (type && type->length) {
-		DROP(cmd);
+	if (type && type->length)
+		goto done;
+	if (!diskcache || private)
+		option(cmd, "disable-http-cache", NULL);
+	if (!private) {
+		if ((paths = extswitch())) {
+			option(cmd, "load-extension", paths);
+			g_free(paths);
+		}
+		goto done;
+	}
+	option(cmd, "disable-background-networking", NULL);
+	option(cmd, "disable-component-update", NULL);
+	option(cmd, "disable-extensions", NULL);
+	option(cmd, "disable-sync", NULL);
+	option(cmd, "disable-notifications", NULL);
+	option(cmd, "disable-geolocation", NULL);
+	option(cmd, "disable-quic", NULL);
+	option(cmd, "dns-prefetch-disable", NULL);
+	option(cmd, "force-webrtc-ip-handling-policy",
+	    "disable_non_proxied_udp");
+	option(cmd, "lang", "en-US");
+	if (proxied) {
+		option(cmd, "proxy-server", private == TOR ?
+		    "socks5://127.0.0.1:9052" : "http://127.0.0.1:4444");
+		option(cmd, "proxy-bypass-list", "<-loopback>");
+		option(cmd, "host-resolver-rules",
+		    "MAP * ~NOTFOUND, EXCLUDE 127.0.0.1");
+		option(cmd, "disable-remote-fonts", NULL);
+	}
+done:
+	DROP(cmd);
+}
+
+static int
+removefile(const char *path, const struct stat *st, int type, struct FTW *ftw)
+{
+	return remove(path);
+}
+
+static void
+cleanup(void)
+{
+	if (nftw(temporary, removefile, 16, FTW_DEPTH | FTW_PHYS) < 0)
+		warn("cannot remove %s", temporary);
+}
+
+static void
+startproxy(void)
+{
+	GSubprocess *p;
+	char *conf, *dir, *arg;
+	int flags;
+
+	flags = G_SUBPROCESS_FLAGS_STDOUT_SILENCE |
+	    G_SUBPROCESS_FLAGS_STDERR_SILENCE;
+	if (private == TOR) {
+		conf = g_build_filename(g_get_user_config_dir(), "tor",
+		    "qutebrowser.torrc", NULL);
+		p = g_subprocess_new(flags, NULL, "tor", "-f", conf, NULL);
+	} else {
+		conf = g_build_filename(g_get_user_config_dir(), "i2pd",
+		    "qutebrowser.conf", NULL);
+		dir = g_build_filename(g_get_user_data_dir(), "i2pd-qutebrowser",
+		    NULL);
+		arg = g_strconcat("--conf=", conf, NULL);
+		p = g_subprocess_new(flags, NULL, "i2pd", arg,
+		    "--datadir", dir, NULL);
+		g_free(arg);
+		g_free(dir);
+	}
+	g_free(conf);
+	if (p)
+		g_object_unref(p);
+	else
+		warnx("could not start the proxy; direct fallback disabled");
+}
+
+static void
+isolated(cef_settings_t *settings)
+{
+	char *path, *fonts, *source;
+	const char *prefs;
+
+	proxied = private == TOR || private == I2P;
+	if (!g_mkdtemp(temporary))
+		err(1, "cannot create temporary Surf profile");
+	atexit(cleanup);
+	if (proxied) {
+		startproxy();
+		g_setenv("TZ", "Atlantic/Reykjavik", TRUE);
+		g_setenv("LANG", "en_US.UTF-8", TRUE);
+		cef_string_clear(&settings->user_agent);
+		settings->user_agent = utf16("Mozilla/5.0 (X11; Linux x86_64; "
+		    "rv:140.0) Gecko/20100101 Firefox/140.0");
+		settings->accept_language_list = utf16("en-US,en");
+	}
+	path = g_build_filename(g_get_user_config_dir(), "qutebrowser",
+	    "tor-fonts.conf", NULL);
+	fonts = g_build_filename(g_get_home_dir(), ".local/share/torbrowser/"
+	    "tbb/x86_64/tor-browser/Browser/fonts", NULL);
+	if (g_file_test(fonts, G_FILE_TEST_IS_DIR) &&
+	    g_file_test(path, G_FILE_TEST_IS_REGULAR))
+		g_setenv("FONTCONFIG_FILE", path, TRUE);
+	g_free(fonts);
+	g_free(path);
+	path = g_build_filename(g_get_user_config_dir(), "qutebrowser",
+	    "harden.js", NULL);
+	if (g_file_get_contents(path, &source, NULL, NULL)) {
+		harden = g_strconcat("(()=>{const TOR=", proxied ? "true;" :
+		    "false;", source, "\n})()", NULL);
+		g_free(source);
+	}
+	g_free(path);
+	settings->root_cache_path = utf16(temporary);
+	/* CEF requires a profile for default content settings.
+	 * Keep proxy profiles and their JavaScript rules on tmpfs. */
+	if (proxied)
+		settings->cache_path = utf16(temporary);
+	settings->log_severity = LOGSEVERITY_DISABLE;
+	path = g_build_filename(temporary, "Default", NULL);
+	if (g_mkdir_with_parents(path, 0700) < 0)
+		err(1, "cannot create temporary profile");
+	g_free(path);
+	path = g_build_filename(temporary, "Default", "Preferences", NULL);
+	prefs = proxied ?
+	    "{\"profile\":{\"cookie_controls_mode\":1,"
+	    "\"default_content_setting_values\":{\"javascript\":2}}}" :
+	    "{\"profile\":{\"cookie_controls_mode\":1}}";
+	if (!g_file_set_contents(path, prefs, -1, NULL))
+		errx(1, "cannot initialize private preferences");
+	g_free(path);
+	forced = showtabs = showstatus = 1;
+}
+
+static void
+openwindow(const char *mode, const char *text)
+{
+	GSubprocess *p;
+	char *exe, *url;
+
+	url = resolve(text);
+	if (!g_str_has_prefix(url, "https://") &&
+	    !g_str_has_prefix(url, "http://") && strcmp(url, "about:blank")) {
+		message("Expected a web address or search");
+		g_free(url);
 		return;
 	}
-	if (!diskcache) {
-		key = utf16("disable-http-cache");
-		cmd->append_switch(cmd, &key);
-		cef_string_clear(&key);
-	}
-	if ((paths = extswitch())) {
-		key = utf16("load-extension");
-		val = utf16(paths);
-		cmd->append_switch_with_value(cmd, &key, &val);
-		cef_string_clear(&key);
-		cef_string_clear(&val);
-		g_free(paths);
-	}
-	DROP(cmd);
+	exe = g_file_read_link("/proc/self/exe", NULL);
+	p = exe ? g_subprocess_new(G_SUBPROCESS_FLAGS_NONE, NULL, exe,
+	    "-P", mode, "--", url, NULL) : NULL;
+	if (p)
+		g_object_unref(p);
+	else
+		message("Cannot start private Surf");
+	g_free(exe);
+	g_free(url);
 }
 
 static int
@@ -1477,8 +2911,18 @@ main(int argc, char **argv)
 	code = cef_execute_process(&args, &app, NULL);
 	if (code >= 0)
 		_exit(code);
-	while ((c = getopt(argc, argv, "C:dDe:fFiIkKmMnNr:sSu:vwz:")) != -1) {
+	while ((c = getopt(argc, argv, "C:dDe:fFiIkKmMnNP:r:sSu:vwz:")) != -1) {
 		switch (c) {
+		case 'P':
+			if (!strcmp(optarg, "tor"))
+				private = TOR;
+			else if (!strcmp(optarg, "i2p"))
+				private = I2P;
+			else if (!strcmp(optarg, "incog"))
+				private = INCOG;
+			else
+				errx(1, "expected incog, tor or i2p");
+			break;
 		case 'C': stylefile = optarg; break;
 		case 'd': case 'D': diskcache = c == 'D'; break;
 		case 'k': case 'K': kiosk = c == 'K'; break;
@@ -1486,6 +2930,7 @@ main(int argc, char **argv)
 		case 'n': case 'N': inspector = c == 'N'; break;
 		case 'r': scriptfile = optarg; break;
 		case 'u':
+			customagent = 1;
 			cef_string_clear(&settings.user_agent);
 			settings.user_agent = utf16(optarg);
 			break;
@@ -1502,51 +2947,79 @@ main(int argc, char **argv)
 		case 'w': printid = 1; break;
 		case 'v': puts("surf CEF " CEF_VERSION); return 0;
 		default:
-			errx(1, "usage: surf [-dDfFiIkKmMnNsSvw] [-e xid] "
+			errx(1, "usage: surf [-dDfFiIkKmMnNsSvw] [-e xid] [-P incog|tor|i2p] "
 			    "[-C css] [-r script] [-u agent] [-z zoom] [uri]");
 		}
 	}
 	dir = g_build_filename(g_get_user_config_dir(), "surf", NULL);
-	if (g_mkdir_with_parents(dir, 0700) < 0)
+	if (!private && g_mkdir_with_parents(dir, 0700) < 0)
 		err(1, "%s", dir);
 	historyfile = g_build_filename(dir, "history.txt", NULL);
+	cmdfile = g_build_filename(dir, "cmd-history", NULL);
 	if (!scriptfile)
 		scriptfile = g_build_filename(dir, "script.js", NULL);
 	g_free(dir);
-	blocklist();
-	dir = g_build_filename(g_get_user_data_dir(), "surf", "cef", NULL);
 	settings.size = sizeof(settings);
-	settings.root_cache_path = utf16(dir);
-	settings.cache_path = utf16(dir);
+	if (private) {
+		isolated(&settings);
+	} else {
+		dir = g_build_filename(g_get_user_data_dir(), "surf", "cef", NULL);
+		settings.root_cache_path = utf16(dir);
+		settings.cache_path = utf16(dir);
+		settings.persist_session_cookies = 1;
+		settings.log_severity = LOGSEVERITY_WARNING;
+		g_free(dir);
+	}
 	settings.resources_dir_path = utf16(CEFLIB);
 	settings.locales_dir_path = utf16(CEFLIB "/locales");
-	settings.persist_session_cookies = 1;
-	settings.log_severity = LOGSEVERITY_WARNING;
-	g_free(dir);
 	if (!cef_initialize(&args, &settings, &app, NULL)) {
 		code = cef_get_exit_code();
 		return code == CEF_RESULT_CODE_NORMAL_EXIT_PROCESS_NOTIFIED ? 0 : code;
 	}
 	cef_string_clear(&settings.user_agent);
+	cef_string_clear(&settings.accept_language_list);
 	cef_string_clear(&settings.root_cache_path);
 	cef_string_clear(&settings.cache_path);
 	cef_string_clear(&settings.resources_dir_path);
 	cef_string_clear(&settings.locales_dir_path);
+	if (proxied) {
+		cef_request_context_t *ctx;
+		int setting;
+
+		ctx = cef_request_context_get_global_context();
+		setting = ctx->get_content_setting(ctx, NULL, NULL,
+		    CEF_CONTENT_SETTING_TYPE_JAVASCRIPT);
+		DROP(&ctx->base);
+		if (setting != CEF_CONTENT_SETTING_VALUE_BLOCK) {
+			cef_shutdown();
+			errx(1, "cannot verify proxy profile JavaScript policy");
+		}
+	}
+	if (!proxied) {
+		blockfile(g_build_filename(g_get_user_config_dir(), "surf",
+		    "adblock", NULL));
+		blockfile(g_build_filename(g_get_user_data_dir(), "qutebrowser",
+		    "blocked-hosts", NULL));
+	}
+	g_set_prgname("surf");
 	gtk_init(NULL, NULL);
 	window(embed);
+	commandfile(0);
 	if (printid) {
 		printf("%lu\n", xid);
 		fflush(stdout);
+	}
+	if (private) {
+		gtk_widget_show(tabs);
+		gtk_widget_show(status);
 	}
 	if (full)
 		gtk_window_fullscreen(GTK_WINDOW(win));
 	client.get_life_span_handler = getlife;
 	client.get_load_handler = getloads;
 	loads.on_load_end = loaded;
-	if (blocked) {
-		client.get_request_handler = getrequests;
-		requests.get_resource_request_handler = resource;
-	}
+	client.get_request_handler = getrequests;
+	requests.get_resource_request_handler = resource;
 	client.get_display_handler = getscreen;
 	client.get_keyboard_handler = getkeyboard;
 	client.get_focus_handler = getfocushandler;
@@ -1564,6 +3037,7 @@ main(int argc, char **argv)
 	if (!cur)
 		load(argv[optind], 1);
 	cef_run_message_loop();
+	restorejs();
 	cef_shutdown();
 	if (blocked)
 		g_hash_table_unref(blocked);
