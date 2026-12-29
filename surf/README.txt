@@ -1,12 +1,16 @@
 surf
 
 A keyboard-driven X11 browser using the Chromium Embedded Framework C API.
-The page occupies the window until a prompt, completion or message appears.
+The top strip holds tabs on the left and extension icons on the right.
+Press xt to hide or restore it. Ctrl-p pins the current tab as an icon.
+Click a tab to select it. Middle-click or use the close mark to close a
+regular tab. Prompts and search stay below the page.
 
 Build
 
-Install GTK 3, Xlib, SQLite 3, pkg-config and a Linux X11 CEF distribution supporting
-API 15800. Set CEFINC and CEFLIB in config.mk for the headers and runtime.
+Install GTK 3, JSON-GLib, Xlib, SQLite 3, pkg-config and a Linux X11 CEF
+distribution supporting API 15800. Set CEFINC and CEFLIB in config.mk for
+the headers and runtime.
 CEFLIB must contain libcef.so, the Chromium resources and locales. Keep
 Chromium's sandbox available. No C++ wrapper or WebKit build is needed.
 
@@ -38,14 +42,28 @@ Tab and Shift-Tab cycle matches. Escape returns to browsing.
 
 Extensions
 
-Use unpacked Chromium extensions from trusted sources. In Surf type
-:ext add /absolute/path/to/reader and press Enter. Restart Surf. The
-directory basename is the name for :ext disable reader, :ext enable reader
-and :ext remove reader. The files stay in their original directory.
-:ext list reports the configuration for the next launch. Chromium validates
-manifests at startup. No toolbar, extension popup or store installer is
-provided. Content scripts can run in the page. Availability of other
-extension APIs depends on CEF.
+Use unpacked Chromium extensions from trusted sources. The registry is
+$XDG_CONFIG_HOME/surf/extensions (normally ~/.config/surf/extensions).
+Each INI group has an absolute path and an enabled boolean. The directory
+must contain manifest.json. The directory basename becomes the name.
+
+    :ext add /absolute/path/to/reader
+    :ext list
+    :ext disable reader
+    :ext enable reader
+    :ext remove reader
+
+Use ,e to list entries, ,E for the command prompt and ,A to add a folder.
+A plus or minus shows the setting for the next launch. Quit all ordinary
+Surf windows and restart to apply changes. Removing a registration leaves
+the files on disk. Unpacked copies need to be updated separately.
+
+Click an icon to open its declared popup. Escape or a click outside closes
+it. Right-click opens options, or Chromium's details for the extension if
+it has no options page. A left click on a background-only extension does the
+same. The popup uses the current profile. Surf does not synthesize an
+extension action event or a temporary activeTab permission. Some extensions
+depend on those Chrome UI features. No extensions load in private windows.
 
 Data
 
@@ -56,7 +74,7 @@ The history menu reads qutebrowser's completion database read-only.
 Ctrl-P and Ctrl-N recall previous commands and Ctrl-W removes a word.
 The Folio light and dark palettes follow _SRS_APPEARANCE on the X root
 window. The ,dm shortcut independently toggles forced page darkening.
-Use xb, xt or xx to show the status line, tab list or both below the page.
+Use xb for the bottom status line, xt for the top strip and xx for both.
 
 Private windows
 

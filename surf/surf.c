@@ -16,10 +16,13 @@
 #include <include/capi/cef_browser_capi.h>
 #include <include/capi/cef_client_capi.h>
 #include <include/capi/cef_parser_capi.h>
+#include <include/capi/views/cef_browser_view_capi.h>
+#include <include/capi/views/cef_window_capi.h>
 #include <include/cef_api_hash.h>
 #include <include/cef_version.h>
 
 #include "actions.h"
+#include "addons.h"
 #include "extensions.h"
 #include "keys.h"
 #include "search.h"
@@ -41,7 +44,13 @@ typedef struct {
 typedef struct {
 	cef_browser_t *browser;
 	cef_browser_host_t *host;
+	cef_window_t *window;
 	GtkWidget *view;
+	GtkWidget *button;
+	GdkPixbuf *icon;
+	int hover;
+	int hoverclose;
+	int tone;
 	char *url;
 	char *title;
 	cef_registration_t *registration;
@@ -49,6 +58,7 @@ typedef struct {
 	int mode;
 	int closing;
 	int pinned;
+	unsigned int serial;
 } Tab;
 
 typedef struct {
@@ -65,7 +75,13 @@ static int alive(cef_base_ref_counted_t *base);
 static void prompt(const char *text);
 static void newtab(const char *url, int background);
 static void selecttab(Tab *tab);
+static void closetab(Tab *t);
+static void focus(void);
+static void hidepanel(void);
+static void showpanel(GtkWidget *button, const char *url);
+static gboolean opentab(void *data);
 static void refresh(void);
+static const char *stripcolor(void);
 static void paintmenu(void);
 static void find(const char *text, int forward, int next);
 static void closeall(void);
@@ -75,6 +91,7 @@ static void hint(const char *mode, int key);
 static GtkWidget *win, *stack, *bar, *entry, *status, *tabs, *menu;
 static GtkWidget *rows[24], *heading;
 enum { NORMAL, INCOG, TOR, I2P };
+enum { ROW = 26, ICON = 16, MINWIDTH = 72, MAXWIDTH = 244 };
 static const char *modes[] = { "", "INCOG", "TOR", "I2P" };
 static int private, proxied;
 static char temporary[] = "/dev/shm/surf-XXXXXX", *harden;
@@ -105,6 +122,7 @@ static cef_browser_process_handler_t process = {
 	.base = BASE(cef_browser_process_handler_t)
 };
 HANDLER(cef_keyboard_handler_t, keyboard)
+HANDLER(cef_input_handler_t, mouse)
 HANDLER(cef_display_handler_t, screen)
 HANDLER(cef_focus_handler_t, focushandler)
 HANDLER(cef_life_span_handler_t, life)
@@ -360,7 +378,13 @@ scheme(void)
 	    "color: @text; background: @paper; border-radius: 0;"
 	    "border: none; box-shadow: none; min-height: 18px;}"
 	    "#tabs, #status, #message {color: @ink; background: @panel;}"
-	    "#tabs {color: @muted;}"
+	    "#tabs {color: @muted; background: %s; padding: 0 2px; min-height: 26px;}"
+	    "#tabs scrolledwindow, #tabs viewport, #tabs box {"
+	    "background: transparent; border: 0; box-shadow: none;}"
+	    "#tabs #addon {min-height: 22px; min-width: 24px; margin: 2px 1px;"
+	    "padding: 0; box-shadow: none; background: transparent;"
+	    "border: none; border-radius: 6px; transition: none;}"
+	    "#tabs #addon:hover {background: alpha(@paper,0.48);}"
 	    "#insert {color: %s; background: %s;}"
 	    "#pass {color: @link; background: %s;}"
 	    "#completion {background: @stripe;}"
@@ -376,7 +400,8 @@ scheme(void)
 	    dark ? "#262628" : "#f7f7f6", dark ? "#f1f1f1" : "#191918",
 	    dark ? "#5c5c5c" : "#cccccc", dark ? "#1d1d1d" : "#fafafa",
 	    dark ? "#363636" : "#ececec", dark ? "#b4b4b1" : "#626260",
-	    dark ? "#91c8ff" : "#075eb5", dark ? "#7ee2a8" : "#137333",
+	    dark ? "#91c8ff" : "#075eb5", stripcolor(),
+	    dark ? "#7ee2a8" : "#137333",
 	    dark ? "#203a2c" : "#e6f4eb", dark ? "#20354b" : "#e2effc");
 	if (private) {
 		char *normal;
@@ -385,7 +410,7 @@ scheme(void)
 		style = g_strdup_printf("%s"
 		    "#tabs, #message, #status, entry {background:#141414;"
 		    "color:#d0d0d0; border-color:%s;}"
-		    "#tabs {color:#9a9a9a; border-bottom:2px solid %s;}"
+		    "#tabs {color:#9a9a9a; border-bottom:1px solid %s;}"
 		    "#status {color:#7fb07f;}"
 		    "#completion, #completion #even label {background:#101010;}"
 		    "#completion label {background:#0c0c0c; color:#d0d0d0;}"
@@ -500,12 +525,699 @@ lookup(cef_browser_t *browser)
 	return NULL;
 }
 
+/* The tab strip and extension actions share one row. */
+static GtkWidget *strip, *pagesbox;
+static char *addonpaths;
+static GtkWidget *panel, *anchor, *nextbutton;
+static cef_browser_t *panelbrowser;
+static cef_browser_host_t *panelhost;
+static cef_client_t panelclient = { .base = BASE(cef_client_t) };
+static int dismissing;
+static int panelfocus;
+
+/* Chrome may create a native window for an extension's tabs.create().
+ * Redirect those navigations into the same Surf window. */
+static cef_client_t auxiliary = { .base = BASE(cef_client_t) };
+HANDLER(cef_request_handler_t, auxrequest)
+HANDLER(cef_life_span_handler_t, auxlife)
+static GList *auxwindows;
+
+static cef_client_t *
+defaultclient(cef_browser_process_handler_t *self)
+{
+	return &auxiliary;
+}
+
+static void
+auxcreated(cef_life_span_handler_t *self, cef_browser_t *b)
+{
+	auxwindows = g_list_prepend(auxwindows, b);
+}
+
+static void
+auxclosed(cef_life_span_handler_t *self, cef_browser_t *b)
+{
+	cef_browser_t *other;
+	GList *p;
+
+	for (p = auxwindows; p; p = p->next) {
+		other = p->data;
+		if (b->get_identifier(b) == other->get_identifier(other)) {
+			auxwindows = g_list_delete_link(auxwindows, p);
+			DROP(other);
+			break;
+		}
+	}
+	DROP(b);
+	if (quitting && !pages && !panelhost && !auxwindows)
+		cef_quit_message_loop();
+}
+
+static int
+auxbrowse(cef_request_handler_t *self, cef_browser_t *b, cef_frame_t *frame,
+    cef_request_t *request, int gesture, int redirect)
+{
+	cef_string_userfree_t addr;
+	cef_browser_host_t *host;
+	char *url;
+	int route;
+
+	addr = request->get_url(request);
+	url = utf8(addr);
+	cef_string_userfree_free(addr);
+	route = frame->is_main(frame) && !redirect &&
+	    (g_str_has_prefix(url, "https://") ||
+	    g_str_has_prefix(url, "http://") ||
+	    g_str_has_prefix(url, "chrome-extension://"));
+	if (route) {
+		/* Apply Surf's popup rule to automatic install/welcome tabs too. */
+		if (gesture || panelhost)
+			g_idle_add_full(G_PRIORITY_DEFAULT_IDLE, opentab, url,
+			    g_free);
+		else
+			g_free(url);
+		host = b->get_host(b);
+		host->close_browser(host, 1);
+		DROP(host);
+	} else {
+		g_free(url);
+	}
+	DROP(request);
+	DROP(frame);
+	DROP(b);
+	return route;
+}
+
+typedef struct {
+	cef_download_image_callback_t callback;
+	int refs;
+	int browser;
+	unsigned int serial;
+} Favicon;
+
+static void
+iconretain(cef_base_ref_counted_t *base)
+{
+	g_atomic_int_inc(&((Favicon *)base)->refs);
+}
+
+static int
+iconrelease(cef_base_ref_counted_t *base)
+{
+	if (!g_atomic_int_dec_and_test(&((Favicon *)base)->refs))
+		return 0;
+	g_free(base);
+	return 1;
+}
+
+/* Some sites send a single solid light or dark glyph. Keep colored and
+ * opaque images unchanged when the desktop appearance switches. */
+static int
+icontone(GdkPixbuf *pix)
+{
+	const guchar *p;
+	int x, y, light = 1, shade = 1, clear = 0;
+
+	if (gdk_pixbuf_get_n_channels(pix) != 4)
+		return 0;
+	for (y = 0; y < gdk_pixbuf_get_height(pix); y++) {
+		p = gdk_pixbuf_read_pixels(pix) + y * gdk_pixbuf_get_rowstride(pix);
+		for (x = 0; x < gdk_pixbuf_get_width(pix); x++, p += 4) {
+			if (p[3] < 64) {
+				clear++;
+				continue;
+			}
+			if (p[0] < 192 || p[1] < 192 || p[2] < 192)
+				light = 0;
+			if (p[0] > 86 || p[1] > 86 || p[2] > 86)
+				shade = 0;
+			if (!light && !shade)
+				return 0;
+		}
+	}
+	return clear ? light - shade : 0;
+}
+
+static void
+iconready(cef_download_image_callback_t *self, const cef_string_t *url,
+    int statuscode, cef_image_t *image)
+{
+	Favicon *request = (Favicon *)self;
+	cef_binary_value_t *bitmap;
+	GdkPixbuf *pix;
+	Tab *t;
+	GList *p;
+	int w, h;
+	size_t size;
+
+	if (!image)
+		return;
+	for (p = pages; p; p = p->next) {
+		t = p->data;
+		if (t->closing || t->browser->get_identifier(t->browser) !=
+		    request->browser || t->serial != request->serial)
+			continue;
+		bitmap = image->get_as_bitmap(image, 1, CEF_COLOR_TYPE_RGBA_8888,
+		    CEF_ALPHA_TYPE_POSTMULTIPLIED, &w, &h);
+		if (!bitmap)
+			break;
+		if (w > 0 && w <= 128 && h > 0 && h <= 128) {
+			size = w * h * 4;
+			pix = gdk_pixbuf_new(GDK_COLORSPACE_RGB, TRUE, 8, w, h);
+			if (bitmap->get_data(bitmap, gdk_pixbuf_get_pixels(pix),
+			    size, 0) == size) {
+				g_clear_object(&t->icon);
+				t->icon = gdk_pixbuf_scale_simple(pix, ICON, ICON,
+				    GDK_INTERP_BILINEAR);
+				t->tone = icontone(t->icon);
+				gtk_widget_queue_draw(t->button);
+			}
+			g_object_unref(pix);
+		}
+		DROP(bitmap);
+		break;
+	}
+	DROP(image);
+}
+
+static void
+favicon(cef_display_handler_t *self, cef_browser_t *b, cef_string_list_t urls)
+{
+	Favicon *request;
+	cef_string_t url = { 0 };
+	Tab *t;
+
+	t = lookup(b);
+	if (t && !t->closing && !proxied && cef_string_list_size(urls) &&
+	    cef_string_list_value(urls, 0, &url)) {
+		request = g_new0(Favicon, 1);
+		request->callback.base = (cef_base_ref_counted_t)
+		    BASE(cef_download_image_callback_t);
+		request->callback.base.add_ref = iconretain;
+		request->callback.base.release = iconrelease;
+		request->callback.on_download_image_finished = iconready;
+		request->refs = 1;
+		request->browser = b->get_identifier(b);
+		request->serial = ++t->serial;
+		t->host->download_image(t->host, &url, 1, 16, 0, &request->callback);
+		cef_string_clear(&url);
+	}
+	DROP(b);
+}
+
+static void
+hidepanel(void)
+{
+	if (!panelhost || dismissing)
+		return;
+	dismissing = 1;
+	gtk_widget_hide(panel);
+	panelhost->close_browser(panelhost, 1);
+}
+
+static void
+panelclosed(void)
+{
+	GtkWidget *button;
+	Addon *a;
+
+	button = nextbutton;
+	nextbutton = NULL;
+	gtk_widget_destroy(panel);
+	DROP(panelhost);
+	DROP(panelbrowser);
+	panel = anchor = NULL;
+	panelhost = NULL;
+	panelbrowser = NULL;
+	dismissing = 0;
+	if (!pages && !auxwindows) {
+		cef_quit_message_loop();
+	} else if (button && cur && !quitting && showtabs) {
+		a = g_object_get_data(G_OBJECT(button), "addon");
+		showpanel(button, a->popup);
+	} else if (panelfocus && !quitting && !gtk_widget_get_visible(entry)) {
+		focus();
+	}
+	panelfocus = 0;
+}
+
+static void
+placepanel(int width, int height)
+{
+	int x, y, right, top, w, h;
+
+	gdk_window_get_origin(gtk_widget_get_window(win), &x, &y);
+	w = gtk_widget_get_allocated_width(win);
+	h = gtk_widget_get_allocated_height(win);
+	gtk_widget_translate_coordinates(anchor, win,
+	    gtk_widget_get_allocated_width(anchor),
+	    gtk_widget_get_allocated_height(anchor), &right, &top);
+	width = MIN(width, w);
+	height = MIN(height, MAX(1, h - top - 4));
+	gtk_window_move(GTK_WINDOW(panel), x + CLAMP(right - width, 0,
+	    w - width), y + top + 2);
+	gtk_window_resize(GTK_WINDOW(panel), width, height);
+	if (panelhost)
+		XResizeWindow(display, panelhost->get_window_handle(panelhost),
+		    width, height);
+}
+
+static int
+panelresize(cef_display_handler_t *self, cef_browser_t *browser,
+    const cef_size_t *size)
+{
+	DROP(browser);
+	if (panelhost && !dismissing)
+		placepanel(size->width, size->height);
+	return 1;
+}
+
+static GdkFilterReturn
+panelout(GdkXEvent *event, GdkEvent *unused, void *data)
+{
+	XEvent *x = event;
+
+	if (x->type == FocusOut && x->xfocus.mode == NotifyNormal &&
+	    x->xfocus.detail != NotifyInferior)
+		hidepanel();
+	return GDK_FILTER_CONTINUE;
+}
+
+static int
+pageclick(cef_input_handler_t *self, cef_browser_t *browser,
+    const cef_mouse_input_event_t *event)
+{
+	DROP(browser);
+	if (panelhost && event->type == CEF_MOUSE_EVENT_DOWN) {
+		panelfocus = 1;
+		hidepanel();
+	}
+	return 0;
+}
+
+static gboolean
+blankclick(GtkWidget *w, GdkEventButton *ev, void *data)
+{
+	if (panelhost) {
+		panelfocus = 1;
+		hidepanel();
+	}
+	return FALSE;
+}
+
+static void
+showpanel(GtkWidget *button, const char *url)
+{
+	cef_browser_settings_t settings = { 0 };
+	cef_window_info_t info = { 0 };
+	cef_size_t min = { 240, 70 }, max = { 620, 720 };
+	cef_string_t addr;
+	XWindowAttributes attrs;
+
+	/* The popup resolves its active tab through Chromium, not GtkStack. */
+	if (cur->window)
+		cur->window->activate(cur->window);
+	anchor = button;
+	panel = gtk_window_new(GTK_WINDOW_POPUP);
+	gtk_window_set_transient_for(GTK_WINDOW(panel), GTK_WINDOW(win));
+	gtk_widget_set_visual(panel, gtk_widget_get_visual(win));
+	gtk_window_set_default_size(GTK_WINDOW(panel), 360, 480);
+	gtk_widget_realize(panel);
+	gtk_widget_add_events(panel, GDK_FOCUS_CHANGE_MASK);
+	gdk_window_add_filter(gtk_widget_get_window(panel), panelout, NULL);
+	placepanel(360, 480);
+	gtk_widget_show(panel);
+	info.size = sizeof(info);
+	info.runtime_style = CEF_RUNTIME_STYLE_ALLOY;
+	info.parent_window = GDK_WINDOW_XID(gtk_widget_get_window(panel));
+	if (XGetWindowAttributes(display, info.parent_window, &attrs))
+		XSelectInput(display, info.parent_window,
+		    attrs.your_event_mask | FocusChangeMask);
+	info.bounds.width = 360;
+	info.bounds.height = 480;
+	settings.size = sizeof(settings);
+	addr = utf16(url);
+	XSync(display, False);
+	panelbrowser = cef_browser_host_create_browser_sync(&info, &panelclient,
+	    &addr, &settings, NULL, NULL);
+	cef_string_clear(&addr);
+	if (!panelbrowser) {
+		gtk_widget_destroy(panel);
+		panel = anchor = NULL;
+		message("Cannot open extension popup");
+		return;
+	}
+	panelhost = panelbrowser->get_host(panelbrowser);
+	panelhost->set_auto_resize_enabled(panelhost, 1, &min, &max);
+	panelhost->set_focus(panelhost, 1);
+}
+
+static gboolean
+addonpress(GtkWidget *button, GdkEventButton *ev, void *data)
+{
+	Addon *a = data;
+
+	if (ev->type != GDK_BUTTON_PRESS || !cur || cur->closing)
+		return FALSE;
+	if (ev->button == 1 && a->popup && panelhost) {
+		if (anchor != button)
+			nextbutton = button;
+		else
+			panelfocus = 1;
+		hidepanel();
+		return TRUE;
+	}
+	if (ev->button == 1 && a->popup)
+		showpanel(button, a->popup);
+	else if (ev->button == 1 || ev->button == 3)
+		newtab(a->options ? a->options : a->details, 0);
+	else
+		return FALSE;
+	return TRUE;
+}
+
+static void
+addbuttons(void)
+{
+	GdkPixbuf *pix;
+	GtkWidget *button, *icon;
+	Addon *a;
+	char **paths, **p;
+
+	if (!addonpaths)
+		return;
+	paths = g_strsplit(addonpaths, ",", -1);
+	for (p = paths; *p; p++) {
+		if (!(a = addonread(*p)))
+			continue;
+		pix = a->icon ? gdk_pixbuf_new_from_file_at_scale(a->icon,
+		    16, 16, TRUE, NULL) : NULL;
+		if (pix) {
+			icon = gtk_image_new_from_pixbuf(pix);
+			g_object_unref(pix);
+		} else {
+			icon = gtk_image_new_from_icon_name("application-x-addon",
+			    GTK_ICON_SIZE_MENU);
+		}
+		button = gtk_button_new();
+		gtk_widget_set_focus_on_click(button, FALSE);
+		gtk_widget_set_name(button, "addon");
+		gtk_widget_set_tooltip_text(button, a->name);
+		gtk_container_add(GTK_CONTAINER(button), icon);
+		g_object_set_data_full(G_OBJECT(button), "addon", a, addonfree);
+		g_signal_connect(button, "button-press-event",
+		    G_CALLBACK(addonpress), a);
+		gtk_box_pack_start(GTK_BOX(tabs), button, FALSE, FALSE, 0);
+	}
+	g_strfreev(paths);
+}
+
+/* Coordinates are relative to a single 26-pixel tab cell. */
+
+static const char *
+stripcolor(void)
+{
+	return private ? "#141414" : dark ? "#1f1f23" : "#e4e4e5";
+}
+
+static void
+paint(cairo_t *cr, const char *hex)
+{
+	GdkRGBA color;
+
+	gdk_rgba_parse(&color, hex);
+	gdk_cairo_set_source_rgba(cr, &color);
+}
+
+static void
+tile(cairo_t *cr, int w, int h, int pin)
+{
+	double r = 6, a = pin ? 2.5 : 2, b, c;
+
+	b = w - a;
+	c = h - a;
+	cairo_new_sub_path(cr);
+	cairo_arc(cr, b - r, a + r, r, -G_PI_2, 0);
+	cairo_arc(cr, b - r, c - r, r, 0, G_PI_2);
+	cairo_arc(cr, a + r, c - r, r, G_PI_2, G_PI);
+	cairo_arc(cr, a + r, a + r, r, G_PI, 3 * G_PI_2);
+	cairo_close_path(cr);
+}
+
+static void
+tabtext(GtkWidget *widget, cairo_t *cr, const char *text, const char *hex,
+    const char *bg, int left, int right, int h)
+{
+	PangoFontDescription *font;
+	PangoLayout *layout;
+	cairo_pattern_t *fade = NULL;
+	GdkRGBA ink;
+	int width, height;
+
+	if (right <= left)
+		return;
+	layout = gtk_widget_create_pango_layout(widget, text);
+	font = pango_font_description_from_string("Libertinus Sans 13px");
+	pango_layout_set_font_description(layout, font);
+	pango_font_description_free(font);
+	pango_layout_set_single_paragraph_mode(layout, TRUE);
+	pango_layout_get_pixel_size(layout, &width, &height);
+	cairo_save(cr);
+	cairo_rectangle(cr, left, 0, right - left, h);
+	cairo_clip(cr);
+	paint(cr, hex);
+	cairo_move_to(cr, left, (h - height) / 2);
+	pango_cairo_show_layout(cr, layout);
+	if (width > right - left) {
+		gdk_rgba_parse(&ink, bg);
+		fade = cairo_pattern_create_linear(MAX(left, right - 14), 0,
+		    right, 0);
+		cairo_pattern_add_color_stop_rgba(fade, 0, ink.red, ink.green,
+		    ink.blue, 0);
+		cairo_pattern_add_color_stop_rgb(fade, 1, ink.red, ink.green,
+		    ink.blue);
+		cairo_set_source(cr, fade);
+		cairo_rectangle(cr, right - 14, 0, 14, h);
+		cairo_fill(cr);
+		cairo_pattern_destroy(fade);
+	}
+	cairo_restore(cr);
+	g_object_unref(layout);
+}
+
+static gboolean
+drawtab(GtkWidget *widget, cairo_t *cr, void *data)
+{
+	Tab *t = data, *next;
+	GList *pos;
+	const char *selected, *hover, *line, *ink, *name, *bg;
+	int w, h, x, y, active, hot;
+
+	w = gtk_widget_get_allocated_width(widget);
+	h = gtk_widget_get_allocated_height(widget);
+	active = t == cur;
+	hot = t->hover || active;
+	pos = g_list_find(pages, t);
+	next = pos && pos->next ? pos->next->data : NULL;
+	line = dark ? "#505053" : "#c9c9ca";
+	hover = dark ? "#313135" : "#f2f2f3";
+	selected = private ? (proxied ? "#2b1f38" : "#262626") :
+	    dark ? "#39393b" : "#ffffff";
+	ink = hot ? (dark ? "#f1f1f1" : "#3c4043") :
+	    dark ? "#bbbbbc" : "#6e7074";
+
+	bg = active ? selected : t->hover ? hover : stripcolor();
+	paint(cr, stripcolor());
+	cairo_paint(cr);
+	if (t->pinned || hot) {
+		tile(cr, w, h, t->pinned);
+		paint(cr, bg);
+		cairo_fill_preserve(cr);
+		if (t->pinned) {
+			paint(cr, line);
+			cairo_set_line_width(cr, 1);
+			cairo_stroke(cr);
+		} else {
+			cairo_new_path(cr);
+		}
+	} else if (!next || (next != cur && !next->hover)) {
+		paint(cr, dark ? "#454549" : "#d0d0d1");
+		cairo_rectangle(cr, w - 1, (h - 12) / 2, 1, 12);
+		cairo_fill(cr);
+	}
+	x = t->pinned ? (w - ICON) / 2 : 10;
+	y = (h - ICON) / 2;
+	if (t->icon && t->tone == (dark ? -1 : 1)) {
+		cairo_surface_t *mask;
+
+		mask = gdk_cairo_surface_create_from_pixbuf(t->icon, 1, NULL);
+		paint(cr, dark ? "#e5e5e7" : "#24292f");
+		cairo_mask_surface(cr, mask, x, y);
+		cairo_surface_destroy(mask);
+	} else if (t->icon) {
+		gdk_cairo_set_source_pixbuf(cr, t->icon, x, y);
+		cairo_rectangle(cr, x, y, ICON, ICON);
+		cairo_fill(cr);
+	} else {
+		paint(cr, dark ? "#9aa0a6" : "#85898e");
+		cairo_set_line_width(cr, 1.2);
+		cairo_arc(cr, x + 8, y + 8, 6, 0, 2 * G_PI);
+		cairo_move_to(cr, x + 2, y + 8);
+		cairo_line_to(cr, x + 14, y + 8);
+		cairo_stroke(cr);
+		cairo_save(cr);
+		cairo_translate(cr, x + 8, y + 8);
+		cairo_scale(cr, .46, 1);
+		cairo_arc(cr, 0, 0, 6, 0, 2 * G_PI);
+		cairo_restore(cr);
+		cairo_stroke(cr);
+	}
+	if (t->pinned)
+		return FALSE;
+	name = *t->title ? t->title : t->url;
+	if (!strcmp(name, "about:blank"))
+		name = "New tab";
+	tabtext(widget, cr, name, ink, bg, 32, w - (hot ? 28 : 10), h);
+	if (hot) {
+		x = w - 16;
+		y = h / 2;
+		if (t->hoverclose) {
+			paint(cr, dark ? "#525256" : "#dcdcdd");
+			cairo_arc(cr, x, y, 8, 0, 2 * G_PI);
+			cairo_fill(cr);
+		}
+		paint(cr, dark ? "#e7e7e8" : "#464649");
+		cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
+		cairo_set_line_width(cr, 1.45);
+		cairo_move_to(cr, x - 3, y - 3);
+		cairo_line_to(cr, x + 3, y + 3);
+		cairo_move_to(cr, x - 3, y + 3);
+		cairo_line_to(cr, x + 3, y - 3);
+		cairo_stroke(cr);
+	}
+	return FALSE;
+}
+
+static gboolean
+tabevent(GtkWidget *widget, GdkEvent *ev, void *data)
+{
+	Tab *t = data;
+	double x, y;
+	int over, close, left;
+
+	if (ev->type != GDK_BUTTON_PRESS && ev->type != GDK_ENTER_NOTIFY &&
+	    ev->type != GDK_LEAVE_NOTIFY && ev->type != GDK_MOTION_NOTIFY)
+		return FALSE;
+	if (!gdk_event_get_coords(ev, &x, &y))
+		return FALSE;
+	over = ev->type != GDK_LEAVE_NOTIFY;
+	left = gtk_widget_get_allocated_width(widget) - 16;
+	close = !t->pinned && over && fabs(x - left) <= 8 &&
+	    fabs(y - ROW / 2) <= 8;
+	if (t->hover != over || t->hoverclose != close) {
+		t->hover = over;
+		t->hoverclose = close;
+		gtk_widget_queue_draw(pagesbox);
+	}
+	if (ev->type != GDK_BUTTON_PRESS)
+		return FALSE;
+	hidepanel();
+	if (!t->pinned && (ev->button.button == 2 ||
+	    (ev->button.button == 1 && close))) {
+		if (pages->next)
+			closetab(t);
+		else
+			closeall();
+	} else if (ev->button.button == 1) {
+		selecttab(t);
+	}
+	return TRUE;
+}
+
+static void
+reveal(GtkWidget *widget, GtkAllocation *rect, void *data)
+{
+	GtkAdjustment *adj;
+	GtkAllocation bounds;
+
+	if (!cur || !cur->button || !showtabs)
+		return;
+	adj = gtk_scrolled_window_get_hadjustment(GTK_SCROLLED_WINDOW(strip));
+	gtk_widget_get_allocation(cur->button, &bounds);
+	gtk_adjustment_clamp_page(adj, bounds.x, bounds.x + bounds.width);
+}
+
+static void
+addtab(Tab *t)
+{
+	t->button = gtk_drawing_area_new();
+	gtk_widget_add_events(t->button, GDK_BUTTON_PRESS_MASK |
+	    GDK_ENTER_NOTIFY_MASK | GDK_LEAVE_NOTIFY_MASK |
+	    GDK_POINTER_MOTION_MASK);
+	gtk_box_pack_start(GTK_BOX(pagesbox), t->button, FALSE, FALSE, 0);
+	g_signal_connect(t->button, "event", G_CALLBACK(tabevent), t);
+	g_signal_connect(t->button, "draw", G_CALLBACK(drawtab), t);
+	gtk_widget_show(t->button);
+}
+
+static void
+tablabels(void)
+{
+	Tab *t;
+	GList *p;
+	int width, pins = 0, normal = 0;
+
+	for (p = pages; p; p = p->next) {
+		t = p->data;
+		if (t->pinned)
+			pins++;
+		else
+			normal++;
+	}
+	width = gtk_widget_get_allocated_width(strip) - pins * ROW;
+	width = CLAMP(width / MAX(1, normal), MINWIDTH, MAXWIDTH);
+	for (p = pages; p; p = p->next) {
+		t = p->data;
+		gtk_widget_set_size_request(t->button, t->pinned ? ROW : width,
+		    ROW);
+		gtk_widget_queue_draw(t->button);
+	}
+	reveal(NULL, NULL, NULL);
+}
+
+static void
+stripresize(GtkWidget *widget, GtkAllocation *rect, void *data)
+{
+	static int width;
+
+	if (width != rect->width) {
+		width = rect->width;
+		tablabels();
+	}
+}
+
+static void
+topbar(GtkWidget *box)
+{
+	tabs = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+	gtk_box_pack_start(GTK_BOX(box), tabs, FALSE, FALSE, 0);
+	strip = gtk_scrolled_window_new(NULL, NULL);
+	gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(strip),
+	    GTK_POLICY_EXTERNAL, GTK_POLICY_NEVER);
+	gtk_box_pack_start(GTK_BOX(tabs), strip, TRUE, TRUE, 0);
+	pagesbox = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+	gtk_container_add(GTK_CONTAINER(strip), pagesbox);
+	g_signal_connect(strip, "size-allocate", G_CALLBACK(stripresize), NULL);
+	g_signal_connect(pagesbox, "size-allocate", G_CALLBACK(reveal), NULL);
+	addbuttons();
+	gtk_widget_show_all(tabs);
+	showtabs = !kiosk;
+	gtk_widget_set_visible(tabs, showtabs);
+}
+
 static void
 refresh(void)
 {
-	GString *s;
-	GList *p;
-	Tab *t;
 	char *title;
 
 	if (!cur)
@@ -527,25 +1239,8 @@ refresh(void)
 		gtk_widget_set_visible(status, (showstatus || insert || passthrough) &&
 		    !gtk_widget_get_visible(entry));
 	}
-	if (!showtabs)
-		return;
-	s = g_string_new(NULL);
-	for (p = pages; p; p = p->next) {
-		t = p->data;
-		title = g_markup_escape_text(*t->title ? t->title : t->url, -1);
-		if (t == cur)
-			g_string_append_printf(s, "<span background='%s' "
-			    "foreground='%s'>  %s  </span>",
-			    private ? (proxied ? "#2b1f38" : "#262626") :
-			    dark ? "#363636" : "#ececec",
-			    private ? "#d0d0d0" :
-			    dark ? "#f1f1f1" : "#191918", title);
-		else
-			g_string_append_printf(s, "  %s  ", title);
-		g_free(title);
-	}
-	gtk_label_set_markup(GTK_LABEL(tabs), s->str);
-	g_string_free(s, TRUE);
+	if (showtabs)
+		tablabels();
 }
 
 static gboolean
@@ -580,7 +1275,10 @@ address(cef_display_handler_t *self, cef_browser_t *browser,
 		return;
 	g_free(t->url);
 	t->url = utf8(url);
+	t->serial++;
+	g_clear_object(&t->icon);
 	if (t == cur) {
+		hidepanel();
 		generation++;
 		insert = hinting = count = 0;
 		chord[0] = 0;
@@ -618,6 +1316,8 @@ focus(void)
 		return;
 	gtk_widget_grab_focus(cur->view);
 	cur->host->set_focus(cur->host, 1);
+	if (cur->window)
+		cur->window->activate(cur->window);
 }
 
 static void
@@ -625,14 +1325,22 @@ selecttab(Tab *t)
 {
 	if (!t || t->closing)
 		return;
-	if (cur && !cur->closing)
+	hidepanel();
+	if (cur && cur != t && !cur->closing) {
 		cur->host->set_focus(cur->host, 0);
+		if (cur->window)
+			cur->window->hide(cur->window);
+	}
 	if (cur && cur != t && !cur->closing)
 		previous = cur;
 	generation++;
 	cur = t;
 	chord[0] = count = passthrough = insert = hinting = 0;
 	gtk_stack_set_visible_child(GTK_STACK(stack), t->view);
+	if (t->window) {
+		XSync(display, False);
+		t->window->show(t->window);
+	}
 	refresh();
 	focus();
 }
@@ -655,7 +1363,8 @@ newtab(const char *url, int background)
 	gtk_widget_show(t->view);
 	gtk_widget_realize(t->view);
 	info.size = sizeof(info);
-	info.runtime_style = CEF_RUNTIME_STYLE_ALLOY;
+	info.runtime_style = addonpaths ? CEF_RUNTIME_STYLE_CHROME :
+	    CEF_RUNTIME_STYLE_ALLOY;
 	info.parent_window = GDK_WINDOW_XID(gtk_widget_get_window(t->view));
 	info.bounds.width = gtk_widget_get_allocated_width(stack);
 	info.bounds.height = gtk_widget_get_allocated_height(stack);
@@ -676,6 +1385,16 @@ newtab(const char *url, int background)
 	if (!t->browser)
 		errx(1, "cannot create CEF browser");
 	t->host = t->browser->get_host(t->browser);
+	if (addonpaths) {
+		cef_browser_view_t *bv;
+
+		t->browser->base.add_ref(&t->browser->base);
+		bv = cef_browser_view_get_for_browser(t->browser);
+		if (bv) {
+			t->window = bv->base.get_window(&bv->base);
+			DROP(&bv->base);
+		}
+	}
 	documentstart(t);
 	media(t);
 	if (forced)
@@ -687,8 +1406,11 @@ newtab(const char *url, int background)
 	t->url = g_strdup(url);
 	t->title = g_strdup("");
 	pages = g_list_append(pages, t);
+	addtab(t);
 	g_signal_connect(t->view, "size-allocate", G_CALLBACK(resize), t);
 	if (background && cur) {
+		if (t->window)
+			t->window->hide(t->window);
 		refresh();
 		focus();
 	} else {
@@ -711,6 +1433,12 @@ closed(cef_life_span_handler_t *self, cef_browser_t *browser)
 	GList *p;
 	Tab *t, *next;
 
+	if (panelbrowser && browser->get_identifier(browser) ==
+	    panelbrowser->get_identifier(panelbrowser)) {
+		DROP(browser);
+		panelclosed();
+		return;
+	}
 	t = lookup(browser);
 	DROP(browser);
 	if (!t)
@@ -724,17 +1452,27 @@ closed(cef_life_span_handler_t *self, cef_browser_t *browser)
 		cur = NULL;
 		selecttab(next);
 	}
+	g_clear_object(&t->icon);
+	gtk_widget_destroy(t->button);
 	gtk_widget_destroy(t->view);
 	if (t->registration)
 		DROP(t->registration);
+	if (t->window)
+		DROP(&t->window->base.base);
 	DROP(t->host);
 	DROP(t->browser);
 	g_free(lastclosed);
 	lastclosed = t->url;
 	g_free(t->title);
 	g_free(t);
-	if (!pages)
-		cef_quit_message_loop();
+	if (!pages) {
+		if (panelhost)
+			hidepanel();
+		if (!panelhost && !auxwindows)
+			cef_quit_message_loop();
+	} else {
+		refresh();
+	}
 }
 
 static void
@@ -781,6 +1519,7 @@ tabpos(const char *arg, int move)
 	} else if (move) {
 		pages = g_list_remove(pages, cur);
 		pages = g_list_insert(pages, cur, n);
+		gtk_box_reorder_child(GTK_BOX(pagesbox), cur->button, n);
 		refresh();
 	} else {
 		target = g_list_nth_data(pages, n);
@@ -1421,7 +2160,7 @@ session(int save)
 {
 	GString *buf;
 	GList *p;
-	Tab *t;
+	Tab *t, *active = NULL;
 	char *file, *data, **lines;
 	int i;
 
@@ -1432,10 +2171,15 @@ session(int save)
 		buf = g_string_new(NULL);
 		for (p = pages; p; p = p->next) {
 			t = p->data;
-			if (t != cur && !strpbrk(t->url, "\r\n"))
+			if (strpbrk(t->url, "\r\n"))
+				continue;
+			if (t->pinned)
+				g_string_append_printf(buf, "%c\t%s\n",
+				    t == cur ? 'P' : 'p', t->url);
+			else if (t != cur)
 				g_string_append_printf(buf, "%s\n", t->url);
 		}
-		if (cur && !strpbrk(cur->url, "\r\n"))
+		if (cur && !cur->pinned && !strpbrk(cur->url, "\r\n"))
 			g_string_append_printf(buf, "%s\n", cur->url);
 		if (!g_file_set_contents_full(file, buf->str, buf->len,
 		    G_FILE_SET_CONTENTS_CONSISTENT, 0600, NULL))
@@ -1443,9 +2187,21 @@ session(int save)
 		g_string_free(buf, TRUE);
 	} else if (g_file_get_contents(file, &data, NULL, NULL)) {
 		lines = g_strsplit(data, "\n", -1);
-		for (i = 0; lines[i]; i++)
-			if (*lines[i])
+		for (i = 0; lines[i]; i++) {
+			if (g_str_has_prefix(lines[i], "p\t") ||
+			    g_str_has_prefix(lines[i], "P\t")) {
+				load(lines[i] + 2, 1);
+				cur->pinned = 1;
+				if (*lines[i] == 'P')
+					active = cur;
+			} else if (*lines[i]) {
 				load(lines[i], 1);
+			}
+		}
+		if (active)
+			selecttab(active);
+		else
+			refresh();
 		g_strfreev(lines);
 		g_free(data);
 	}
@@ -1460,9 +2216,18 @@ closeall(void)
 	if (quitting)
 		return;
 	quitting = 1;
+	hidepanel();
 	restorejs();
 	session(1);
 	commandfile(1);
+	for (p = auxwindows; p; p = p->next) {
+		cef_browser_host_t *host;
+		cef_browser_t *b = p->data;
+
+		host = b->get_host(b);
+		host->close_browser(host, 1);
+		DROP(host);
+	}
 	for (p = pages; p; p = p->next)
 		closetab(p->data);
 }
@@ -1982,6 +2747,7 @@ command(const char *text)
 			showstatus = !showstatus;
 		if (!IS("status-toggle"))
 			showtabs = !showtabs;
+		hidepanel();
 		gtk_widget_set_visible(tabs, showtabs);
 		refresh();
 	} else if (IS("q") || IS("quit") || IS("wq")) {
@@ -2044,7 +2810,18 @@ keyevent(cef_keyboard_handler_t *self, cef_browser_t *browser,
 	size_t len;
 	int ctrl, shift, n;
 
-	DROP(browser);
+	if (browser && panelbrowser && browser->get_identifier(browser) ==
+	    panelbrowser->get_identifier(panelbrowser)) {
+		DROP(browser);
+		if (ev->type == KEYEVENT_RAWKEYDOWN && ev->windows_key_code == 27) {
+			panelfocus = 1;
+			hidepanel();
+			return 1;
+		}
+		return 0;
+	}
+	if (browser)
+		DROP(browser);
 	if (gtk_widget_get_visible(entry))
 		return 1;
 	if (!cur || kiosk || ev->type != KEYEVENT_RAWKEYDOWN)
@@ -2092,6 +2869,7 @@ keyevent(cef_keyboard_handler_t *self, cef_browser_t *browser,
 		return 1;
 	}
 	if (key == XK_Escape) {
+		hidepanel();
 		chord[0] = count = insert = 0;
 		if (hinting)
 			hint(NULL, 27);
@@ -2382,6 +3160,26 @@ property(GdkXEvent *ev, GdkEvent *event, void *data)
 	return GDK_FILTER_CONTINUE;
 }
 
+/* With X11 focus on the parent and the pointer over the strip, the
+ * window receives shortcuts directly instead of the Chromium child. */
+static gboolean
+stripkey(GtkWidget *w, GdkEventKey *event, void *data)
+{
+	cef_key_event_t ev = { 0 };
+
+	if (!cur || panelhost || gtk_widget_get_visible(entry))
+		return FALSE;
+	ev.type = KEYEVENT_RAWKEYDOWN;
+	ev.native_key_code = event->hardware_keycode;
+	if (event->state & GDK_CONTROL_MASK)
+		ev.modifiers |= EVENTFLAG_CONTROL_DOWN;
+	if (event->state & GDK_SHIFT_MASK)
+		ev.modifiers |= EVENTFLAG_SHIFT_DOWN;
+	if (event->state & GDK_MOD1_MASK)
+		ev.modifiers |= EVENTFLAG_ALT_DOWN;
+	return keyevent(NULL, NULL, &ev, NULL, NULL);
+}
+
 static gboolean
 deleted(GtkWidget *w, GdkEvent *event, void *data)
 {
@@ -2416,11 +3214,14 @@ window(Window embed)
 	    gtk_widget_get_screen(win), XVisualIDFromVisual(
 	    DefaultVisual(display, DefaultScreen(display)))));
 	g_signal_connect(win, "delete-event", G_CALLBACK(deleted), NULL);
+	g_signal_connect(win, "key-press-event", G_CALLBACK(stripkey), NULL);
+	gtk_widget_add_events(win, GDK_BUTTON_PRESS_MASK);
+	g_signal_connect(win, "button-press-event", G_CALLBACK(blankclick), NULL);
 	box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
 	gtk_container_add(GTK_CONTAINER(win), box);
+	topbar(box);
 	stack = gtk_stack_new();
 	gtk_box_pack_start(GTK_BOX(box), stack, TRUE, TRUE, 0);
-	tabs = label(box);
 	status = label(box);
 	menu = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
 	gtk_box_pack_start(GTK_BOX(box), menu, FALSE, FALSE, 0);
@@ -2700,17 +3501,13 @@ option(cef_command_line_t *cmd, const char *name, const char *value)
 static void
 switches(cef_app_t *self, const cef_string_t *type, cef_command_line_t *cmd)
 {
-	char *paths;
-
 	if (type && type->length)
 		goto done;
 	if (!diskcache || private)
 		option(cmd, "disable-http-cache", NULL);
 	if (!private) {
-		if ((paths = extswitch())) {
-			option(cmd, "load-extension", paths);
-			g_free(paths);
-		}
+		if (addonpaths)
+			option(cmd, "load-extension", addonpaths);
 		goto done;
 	}
 	option(cmd, "disable-background-networking", NULL);
@@ -2885,6 +3682,30 @@ relaunch(cef_browser_process_handler_t *self, cef_command_line_t *cmd,
 	return 1;
 }
 
+/* Surf restores tabs itself. Keep CEF's cookie policy for the next
+ * start without also restoring Chromium windows on this launch. */
+static void
+chromerestore(int restore)
+{
+	cef_request_context_t *ctx;
+	cef_preference_manager_t *prefs;
+	cef_string_t key, error = { 0 };
+	cef_value_t *value;
+
+	if (!addonpaths)
+		return;
+	ctx = cef_request_context_get_global_context();
+	prefs = &ctx->base;
+	key = utf16("session.restore_on_startup");
+	value = cef_value_create();
+	value->set_int(value, restore ? 1 : 5);
+	if (!prefs->set_preference(prefs, &key, value, &error))
+		warnx("cannot set Chromium session restore");
+	cef_string_clear(&error);
+	cef_string_clear(&key);
+	DROP(prefs);
+}
+
 static cef_browser_process_handler_t *
 getprocess(cef_app_t *self)
 {
@@ -2908,9 +3729,17 @@ main(int argc, char **argv)
 	app.on_before_command_line_processing = switches;
 	app.get_browser_process_handler = getprocess;
 	process.on_already_running_app_relaunch = relaunch;
+	process.get_default_client = defaultclient;
+	auxiliary.get_life_span_handler = getauxlife;
+	auxiliary.get_request_handler = getauxrequest;
+	auxlife.on_after_created = auxcreated;
+	auxlife.on_before_close = auxclosed;
+	auxrequest.on_before_browse = auxbrowse;
 	code = cef_execute_process(&args, &app, NULL);
 	if (code >= 0)
 		_exit(code);
+	/* Chromium may rewrite the process title and the argument buffer. */
+	argv = g_strdupv(argv);
 	while ((c = getopt(argc, argv, "C:dDe:fFiIkKmMnNP:r:sSu:vwz:")) != -1) {
 		switch (c) {
 		case 'P':
@@ -2972,12 +3801,15 @@ main(int argc, char **argv)
 	}
 	settings.resources_dir_path = utf16(CEFLIB);
 	settings.locales_dir_path = utf16(CEFLIB "/locales");
+	if (!private)
+		addonpaths = extswitch();
 	if (!cef_initialize(&args, &settings, &app, NULL)) {
 		code = cef_get_exit_code();
 		return code == CEF_RESULT_CODE_NORMAL_EXIT_PROCESS_NOTIFIED ? 0 : code;
 	}
 	cef_string_clear(&settings.user_agent);
 	cef_string_clear(&settings.accept_language_list);
+	chromerestore(0);
 	cef_string_clear(&settings.root_cache_path);
 	cef_string_clear(&settings.cache_path);
 	cef_string_clear(&settings.resources_dir_path);
@@ -3009,10 +3841,8 @@ main(int argc, char **argv)
 		printf("%lu\n", xid);
 		fflush(stdout);
 	}
-	if (private) {
-		gtk_widget_show(tabs);
+	if (private)
 		gtk_widget_show(status);
-	}
 	if (full)
 		gtk_window_fullscreen(GTK_WINDOW(win));
 	client.get_life_span_handler = getlife;
@@ -3029,6 +3859,13 @@ main(int argc, char **argv)
 	life.on_before_popup = popup;
 	screen.on_address_change = address;
 	screen.on_title_change = titlechanged;
+	screen.on_auto_resize = panelresize;
+	screen.on_favicon_urlchange = favicon;
+	client.get_input_handler = getmouse;
+	mouse.on_pre_mouse_event = pageclick;
+	panelclient.get_display_handler = getscreen;
+	panelclient.get_life_span_handler = getlife;
+	panelclient.get_keyboard_handler = getkeyboard;
 	keyboard.on_pre_key_event = keyevent;
 	downloads.on_before_download = download;
 	observer.on_dev_tools_method_result = hintresult;
@@ -3037,8 +3874,11 @@ main(int argc, char **argv)
 	if (!cur)
 		load(argv[optind], 1);
 	cef_run_message_loop();
+	chromerestore(1);
 	restorejs();
 	cef_shutdown();
+	g_free(addonpaths);
+	g_strfreev(argv);
 	if (blocked)
 		g_hash_table_unref(blocked);
 	return 0;

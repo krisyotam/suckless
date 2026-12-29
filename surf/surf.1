@@ -12,7 +12,7 @@ surf \- keyboard-driven Chromium browser for X11
 .RB [ \-z " factor" ]
 .RI [ URI ]
 .SH DESCRIPTION
-Surf displays a page without persistent browser controls. A URI may be
+Surf shows a single row of tabs and extension icons. A URI may be
 a URL, file path or quoted search. Without a URI, Surf restores the last
 saved session or opens a blank page. Further launches open a tab in the
 running profile.
@@ -92,7 +92,11 @@ Previous tab, next tab, close tab, or reopen the last closed tab.
 Copy the URL, open clipboard text, zoom in, zoom out, or reset zoom.
 .TP
 .B xb, xt, xx
-Toggle the status line, tab list, or both at the bottom of the window.
+Toggle the bottom status line, the top strip, or both.
+Click a tab to select it. The current or hovered regular tab shows a
+close mark. Middle-click also closes a regular tab. Ctrl-p toggles an
+icon-only pin. Saved sessions preserve pins.
+Search and commands always open at the bottom.
 .TP
 .B Ctrl-g, Ctrl-s, Ctrl-/, Ctrl-m, Ctrl-h, Ctrl-l, Ctrl-r
 Edit the URL, stop, find, bookmark, go home, go forward or reload.
@@ -154,7 +158,11 @@ the underlying qutebrowser mark.
 Register an unpacked extension by absolute directory path. Use its directory
 basename for later commands. Plus and minus indicate enabled and disabled
 for the next start. Restart Surf to apply changes. Remove leaves files alone.
-Chromium checks the manifest. Extensions requiring toolbar UI are unsuitable.
+Chromium checks the manifest. Unpacked copies require manual updates.
+Click an extension icon for its popup. Escape or a click outside dismisses it.
+Right-click for options or details. Icons with no popup open options or
+details directly. A popup does not grant activeTab or dispatch onClicked.
+Private windows have no extension icons.
 .TP
 .B :js, :images, :darkmode
 Toggle JavaScript or images for the current site, or dark mode for the tab.

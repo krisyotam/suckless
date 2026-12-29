@@ -1,13 +1,14 @@
 include config.mk
 
-OBJ = surf.o keys.o search.o extensions.o actions.o
+OBJ = surf.o addons.o keys.o search.o extensions.o actions.o
 SAFECC = safecc
-keys.o actions.o extensions.o search.o: CC = $(SAFECC)
+addons.o keys.o actions.o extensions.o search.o: CC = $(SAFECC)
 
 surf: $(OBJ)
 	$(CC) $(LDFLAGS) -o $@ $(OBJ) $(LDLIBS)
 
-surf.o: keys.h actions.h extensions.h search.h
+addons.o: addons.h types/ext-glib.h
+surf.o: addons.h keys.h actions.h extensions.h search.h
 actions.o: actions.h
 search.o: search.h engines.h types/search-glib.h
 extensions.o: extensions.h types/ext-glib.h
@@ -22,12 +23,13 @@ check: test-search test-extensions test-keys
 	./test-keys
 
 test-search.o: search.h
-test-extensions.o: extensions.h
+test-extensions.o: extensions.h addons.h
 test-search: test-search.o search.o
-test-extensions: test-extensions.o extensions.o
+test-extensions: test-extensions.o extensions.o addons.o
+test-extensions: TESTLIBS = $(shell pkg-config --libs json-glib-1.0)
 test-keys: test-keys.o keys.o
 test-search test-extensions test-keys:
-	$(CC) $(LDFLAGS) -o $@ $^ $(shell pkg-config --libs glib-2.0)
+	$(CC) $(LDFLAGS) -o $@ $^ $(TESTLIBS) $(shell pkg-config --libs glib-2.0)
 
 clean:
 	rm -f surf $(OBJ) test-search test-search.o test-extensions test-extensions.o test-keys test-keys.o
