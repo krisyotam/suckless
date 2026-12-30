@@ -41,8 +41,13 @@ m to name a quickmark, ,q to recall one, B to load one in a new tab,
 or / to find text on the page. go edits the current URL.
 Tab and Shift-Tab cycle matches. Escape returns to browsing.
 
+Press Ctrl-n or type :window for a new normal window. Each window has
+its own tabs and pins. Normal windows share cookies, logins and
+extensions. Ctrl-Shift-n opens a private window. Use :q to close
+the current window.
+
 After installing an update, type :restart to run the new binary.
-Surf restores the tabs in order, including pins and the active tab.
+Surf restores each window's tabs in order, including pins and selection.
 Pages load again, so save unfinished edits and let downloads finish first.
 Private windows do not save sessions and cannot use :restart.
 Use :reload to refresh only the current page.
@@ -82,7 +87,7 @@ Surf reads qutebrowser quickmarks and bookmarks without writing to them.
 Surf writes its own files under $XDG_CONFIG_HOME/surf and Chromium uses
 $XDG_DATA_HOME/surf/cef. A second launch opens a tab in the running profile.
 The history menu reads qutebrowser's completion database read-only.
-Ctrl-P and Ctrl-N recall previous commands and Ctrl-W removes a word.
+In the prompt, Ctrl-p and Ctrl-n recall commands. Ctrl-w removes a word.
 The Folio light and dark palettes follow _SRS_APPEARANCE on the X root
 window. The ,dm shortcut independently toggles forced page darkening.
 Use xb for the bottom status line, xt for the top strip and xx for both.

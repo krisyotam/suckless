@@ -109,6 +109,9 @@ Scroll one page forward or back, or half a page down or up.
 Select a tab by name or number, go to the first or last tab, move right
 or left, clone the current URL, or close the other unpinned tabs.
 .TP
+.B Ctrl-n, Ctrl-Shift-n
+Open another normal window or a private window, respectively.
+.TP
 .B Ctrl-p, Alt-m, Ctrl-Tab, Ctrl-v
 Pin, mute, return to the last tab or pass keys through until Shift-Escape.
 .TP
@@ -172,18 +175,23 @@ Private windows have no extension icons.
 .B :js, :images, :darkmode
 Toggle JavaScript or images for the current site, or dark mode for the tab.
 .TP
+.B :window
+Open a normal window with its own tabs and pins. Normal windows share
+the same Chromium profile, including cookies and extensions.
+.TP
 .B :tor, :i2p, :incog
 Launch the matching temporary Surf profile with an optional address
 or search. Use ,t or ,n to enter the Tor or incognito prompt.
 .TP
 .B :restart
 Save the current session and run the installed Surf binary again.
-Tabs reopen in order with the same pins and active tab. Pages load
+Each window regains its tab order, pins and active tab. Pages load
 again. Save unfinished edits and let downloads finish before restarting.
 Private windows cannot restart. Use :reload to refresh the current page.
 .TP
 .B :w, :session-load, :q, :wq
-Save tabs, load saved tabs, or save and quit. Both quit commands save.
+Save all windows, load the session, or close the current window.
+Closing the last normal window saves its tabs.
 .SH PRIVATE WINDOWS
 Separate processes keep temporary profiles in /dev/shm and remove them
 on normal exit. No normal history, session, marks or extensions are loaded.

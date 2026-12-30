@@ -10,15 +10,15 @@
 static const char *_Nullable after(const char *text, const char *prefix);
 static int hashost(const char *url);
 static int weburl(const char *url);
-static void reply(const char *line);
+static void reply(Surf *ui, const char *line);
 static void result(GObject *obj, GAsyncResult *res, void *data);
 static void writepage(const char *html, void *data);
-static void userscript(const char *path, int add, const char *url,
+static void userscript(Surf *ui, const char *path, int add, const char *url,
     const char *title, int page, int hint);
-static void play(const char *url);
-static void zotero(const char *url, const char *title, int hint);
-static void reader(void);
-static void style(const char *name);
+static void play(Surf *ui, const char *url);
+static void zotero(Surf *ui, const char *url, const char *title, int hint);
+static void reader(Surf *ui);
+static void style(Surf *ui, const char *name);
 
 static const char *_Nullable
 after(const char *text, const char *prefix)
@@ -56,15 +56,15 @@ weburl(const char *url)
 
 /* Feed targets come from the page. Never run arbitrary script output. */
 static void
-reply(const char *line)
+reply(Surf *ui, const char *line)
 {
 	const char *__null_terminated arg;
 
 	if ((arg = after(line, "open -t ")) && weburl(arg))
-		command(line);
+		command(ui, line);
 	else if ((arg = after(line, "message-info ")) ||
 	    (arg = after(line, "message-error ")))
-		message(arg);
+		message(ui, arg);
 }
 
 __unsafe static void
@@ -73,16 +73,18 @@ result(GObject *obj, GAsyncResult *res, void *data)
 	GSubprocess *proc;
 	char **__null_terminated lines, **__null_terminated line;
 	char *__single out = NULL;
+	Surf *__single ui;
 
 	g_free(data);
 	proc = G_SUBPROCESS(obj);
+	ui = g_object_get_data(obj, "surf");
 	if (!g_subprocess_communicate_utf8_finish(proc, res, &out, NULL, NULL)
 	    || !g_subprocess_get_successful(proc)) {
-		message("Userscript failed");
+		message(ui, "Userscript failed");
 	} else if (out) {
 		lines = g_strsplit(out, "\n", -1);
 		for (line = lines; *line; line++)
-			reply(*line);
+			reply(ui, *line);
 		g_strfreev(lines);
 	}
 	g_free(out);
@@ -100,7 +102,7 @@ writepage(const char *html, void *data)
 
 /* Pipe the DOM to the script and read its reply without temporary files. */
 __unsafe static void
-userscript(const char *path, int add, const char *url,
+userscript(Surf *ui, const char *path, int add, const char *url,
     const char *title, int page, int hint)
 {
 	GSubprocessLauncher *l;
@@ -117,16 +119,20 @@ userscript(const char *path, int add, const char *url,
 	proc = g_subprocess_launcher_spawn(l, NULL, path,
 	    add ? "add" : NULL, NULL);
 	g_object_unref(l);
-	if (!proc)
-		message("Cannot start userscript");
-	else if (page)
-		source(writepage, proc);
+	if (!proc) {
+		message(ui, "Cannot start userscript");
+		return;
+	}
+	g_object_set_data_full(G_OBJECT(proc), "surf", g_rc_box_acquire(ui),
+	    g_rc_box_release);
+	if (page)
+		source(ui, writepage, proc);
 	else
 		writepage("", proc);
 }
 
 __unsafe static void
-play(const char *url)
+play(Surf *ui, const char *url)
 {
 	GSubprocess *proc;
 
@@ -135,32 +141,32 @@ play(const char *url)
 	    "--force-window", "--quiet", "--keep-open=yes", "--ytdl",
 	    "--", url, NULL);
 	if (!proc) {
-		message("Cannot start mpv");
+		message(ui, "Cannot start mpv");
 	} else {
-		script("document.querySelectorAll('video,audio')"
+		script(ui, "document.querySelectorAll('video,audio')"
 		    ".forEach(v=>v.pause())");
 		g_object_unref(proc);
 	}
 }
 
 __unsafe static void
-zotero(const char *url, const char *title, int hint)
+zotero(Surf *ui, const char *url, const char *title, int hint)
 {
 	char *__single path;
 
 	path = g_build_filename(g_get_user_config_dir(),
 	    "qutebrowser/userscripts/qute-zotero", NULL);
-	userscript(path, 0, url, title, !hint, hint);
+	userscript(ui, path, 0, url, title, !hint, hint);
 	g_free(path);
 }
 
 __unsafe static void
-reader(void)
+reader(Surf *ui)
 {
 	char *__single js, *__single lib;
 
 	if (!g_file_get_contents(READER, &lib, NULL, NULL)) {
-		message("Install @mozilla/readability to use reader mode");
+		message(ui, "Install @mozilla/readability to use reader mode");
 		return;
 	}
 	js = g_strconcat("(()=>{const module={};\n", lib, "\n"
@@ -174,19 +180,19 @@ reader(void)
 	    "padding:0 10px;line-height:1.4';"
 	    "r.querySelectorAll('img').forEach(i=>i.style.maxWidth='100%');"
 	    "r.surfOriginal=b;d.body=r;scrollTo(0,0)})()", NULL);
-	script(js);
+	script(ui, js);
 	g_free(js);
 	g_free(lib);
 }
 
 __unsafe static void
-style(const char *name)
+style(Surf *ui, const char *name)
 {
 	char *__single css, *__single escaped, *__single path, *__single sheet;
 	const char *__single root;
 
-	if (samestyle(name)) {
-		setstyle("", "");
+	if (samestyle(ui, name)) {
+		setstyle(ui, "", "");
 		return;
 	}
 	root = g_get_user_config_dir();
@@ -199,7 +205,7 @@ style(const char *name)
 	}
 	if (!g_file_get_contents(path, &css, NULL, NULL)) {
 		g_free(path);
-		message("Missing Solarized Everything CSS stylesheet");
+		message(ui, "Missing Solarized Everything CSS stylesheet");
 		return;
 	}
 	g_free(path);
@@ -211,12 +217,12 @@ style(const char *name)
 	    "d.adoptedStyleSheets=[...d.adoptedStyleSheets.filter("
 	    "t=>!t.surfTheme),s]})()", escaped);
 	g_free(escaped);
-	setstyle(name, sheet);
+	setstyle(ui, name, sheet);
 	g_free(sheet);
 }
 
 int
-action(const char *text, const char *url, const char *title)
+action(Surf *ui, const char *text, const char *url, const char *title)
 {
 	const char *__null_terminated arg;
 	int hint;
@@ -227,29 +233,30 @@ action(const char *text, const char *url, const char *title)
 		title = "";
 	if (!strcmp(text, "mpv")) {
 		if (weburl(url))
-			play(url);
+			play(ui, url);
 		else
-			message("mpv needs a web URL");
+			message(ui, "mpv needs a web URL");
 	} else if (!strcmp(text, "feeds")) {
-		userscript(SCRIPTS "openfeeds", 0, url, title, 1, 0);
+		userscript(ui, SCRIPTS "openfeeds", 0, url, title, 1, 0);
 	} else if (!strcmp(text, "pin") || !strcmp(text, "pin add")) {
-		userscript(pinprogram(), strcmp(text, "pin"), url, title, 0, 0);
+		userscript(ui, pinprogram(), strcmp(text, "pin"), url,
+		    title, 0, 0);
 	} else if (!strcmp(text, "rss") || !strcmp(text, "rss add")) {
 		if (strcmp(text, "rss") && !weburl(url))
-			message("RSS needs a web URL");
+			message(ui, "RSS needs a web URL");
 		else
-			userscript(SCRIPTS "rss", strcmp(text, "rss"),
+			userscript(ui, SCRIPTS "rss", strcmp(text, "rss"),
 			    url, title, 0, 0);
 	} else if (!strcmp(text, "zotero") || !strcmp(text, "zotero-link")) {
 		hint = !!strcmp(text, "zotero");
 		if (hint && !weburl(url))
-			message("Zotero needs a web URL");
+			message(ui, "Zotero needs a web URL");
 		else
-			zotero(url, title, hint);
+			zotero(ui, url, title, hint);
 	} else if (!strcmp(text, "readability")) {
-		reader();
+		reader(ui);
 	} else if (!strcmp(text, "json")) {
-		script("(()=>{const p=document.querySelector('pre')"
+		script(ui, "(()=>{const p=document.querySelector('pre')"
 		    "||document.body;try{const data=JSON.parse(p.textContent,"
 		    "(k,v,c)=>typeof v==='number'?JSON.rawJSON(c.source):v);"
 		    "p.textContent=JSON.stringify(data,null,2);"
@@ -258,9 +265,9 @@ action(const char *text, const char *url, const char *title)
 		if (!strcmp(arg, "apprentice") || !strcmp(arg, "darculized") ||
 		    !strcmp(arg, "gruvbox") || !strcmp(arg, "solarized-dark") ||
 		    !strcmp(arg, "solarized-light"))
-			style(arg);
+			style(ui, arg);
 		else
-			message("Unknown stylesheet");
+			message(ui, "Unknown stylesheet");
 	} else {
 		return 0;
 	}

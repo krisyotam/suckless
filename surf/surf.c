@@ -43,6 +43,7 @@ typedef struct {
 } Key;
 
 typedef struct {
+	Surf *owner;
 	cef_browser_t *browser;
 	cef_browser_host_t *host;
 	cef_window_t *window;
@@ -62,6 +63,61 @@ typedef struct {
 	unsigned int serial;
 } Tab;
 
+struct Surf {
+	GtkWidget *win;
+	GtkWidget *stack;
+	GtkWidget *bar;
+	GtkWidget *entry;
+	GtkWidget *status;
+	GtkWidget *tabs;
+	GtkWidget *menu;
+	GtkWidget *heading;
+	GtkWidget *strip;
+	GtkWidget *pagesbox;
+	GtkWidget *rows[24];
+	GtkWidget *names[24];
+	GtkWidget *urls[24];
+	Window xid;
+	GList *pages;
+	GList *cursor;
+	Tab *cur;
+	Tab *previous;
+	Tab *dragtab;
+	GHashTable *installed;
+	GArray *choices;
+	char *lastfind;
+	char *lastclosed;
+	char *theme;
+	char *sheet;
+	char *draft;
+	char *killbuf;
+	char *prefix;
+	char *filter;
+	char chord[8];
+	unsigned int timeout;
+	unsigned int generation;
+	unsigned int dragtimer;
+	int closing;
+	int nchoices;
+	int selected;
+	int cycling;
+	int findforward;
+	int insert;
+	int hinting;
+	int showstatus;
+	int showtabs;
+	int count;
+	int passthrough;
+	int styles;
+	int forced;
+	int quick;
+	int first;
+	int dragstart;
+	int dragoffset;
+	int dragx;
+	int stripwidth;
+};
+
 typedef struct {
 	cef_string_visitor_t visitor;
 	int refs;
@@ -73,46 +129,41 @@ static void retain(cef_base_ref_counted_t *base);
 static int release(cef_base_ref_counted_t *base);
 static int one(cef_base_ref_counted_t *base);
 static int alive(cef_base_ref_counted_t *base);
-static void prompt(const char *text);
-static void newtab(const char *url, int background);
-static void selecttab(Tab *tab);
+static void prompt(Surf *ui, const char *text);
+static void newtab(Surf *ui, const char *url, int background);
+static void selecttab(Surf *ui, Tab *tab);
 static void closetab(Tab *t);
-static void focus(void);
+static void focus(Surf *ui);
 static void hidepanel(void);
-static void showpanel(GtkWidget *button, const char *url);
-static gboolean opentab(void *data);
-static void refresh(void);
+static void showpanel(Surf *ui, GtkWidget *button, const char *url);
+static void queueopen(Surf *ui, char *url);
+static void refresh(Surf *ui);
 static const char *stripcolor(void);
-static void paintmenu(void);
-static void find(const char *text, int forward, int next);
-static void closeall(void);
+static void paintmenu(Surf *ui);
+static void find(Surf *ui, const char *text, int forward, int next);
+static void closeall(Surf *ui);
 static void restorejs(void);
-static void hint(const char *mode, int key);
+static void hint(Surf *ui, const char *mode, int key);
 
-static GtkWidget *win, *stack, *bar, *entry, *status, *tabs, *menu;
-static GtkWidget *rows[24], *heading;
+static Surf *window(Window embed);
+static void finish(Surf *ui);
+static GdkFilterReturn property(GdkXEvent *ev, GdkEvent *event, void *data);
+static void closeone(Surf *ui);
+
+static GList *windows;
+static Surf *active, *panelowner;
 enum { NORMAL, INCOG, TOR, I2P };
 enum { ROW = 26, ICON = 16, MINWIDTH = 72, MAXWIDTH = 244 };
 static const char *modes[] = { "", "INCOG", "TOR", "I2P" };
 static int private, proxied;
 static char temporary[] = "/dev/shm/surf-XXXXXX", *harden;
-static void openwindow(const char *mode, const char *text);
-static GtkWidget *names[G_N_ELEMENTS(rows)], *urls[G_N_ELEMENTS(rows)];
-static char *lastfind, *lastclosed;
-static int nchoices, selected, cycling, findforward, insert, hinting;
-static int showstatus, showtabs, quitting, nojs, noimages;
-static int restarting;
+static void openwindow(Surf *ui, const char *mode, const char *text);
+static int quitting, nojs, noimages, restarting;
 static char *executable;
-static unsigned int timeout, generation;
 static Display *display;
-static Window xid;
 static Atom uri, go, searchprop;
-static GList *pages;
-static Tab *cur, *previous;
-static int count, passthrough;
-static char chord[8];
 static char *scriptfile, *stylefile, *historyfile;
-static int styles = 1, diskcache, inspector = 1, kiosk;
+static int defstyles = 1, diskcache, inspector = 1, kiosk;
 static double initialzoom;
 static GHashTable *blocked, *jsorigins;
 static int customagent;
@@ -214,12 +265,12 @@ received(cef_string_visitor_t *v, const cef_string_t *text)
 }
 
 void
-source(void (*callback)(const char *, void *), void *data)
+source(Surf *ui, void (*callback)(const char *, void *), void *data)
 {
 	cef_frame_t *frame;
 	Source *s;
 
-	frame = cur->browser->get_main_frame(cur->browser);
+	frame = ui->cur->browser->get_main_frame(ui->cur->browser);
 	if (!frame) {
 		callback("", data);
 		return;
@@ -252,29 +303,28 @@ runjs(cef_frame_t *frame, const char *js)
 	cef_string_clear(&code);
 }
 
-static char *theme, *sheet;
 
 int
-samestyle(const char *name)
+samestyle(Surf *ui, const char *name)
 {
-	return !g_strcmp0(name, theme);
+	return !g_strcmp0(name, ui->theme);
 }
 
 void
-setstyle(const char *name, const char *js)
+setstyle(Surf *ui, const char *name, const char *js)
 {
 	cef_frame_t *frame;
 	GList *p;
 	Tab *t;
 
-	g_free(theme);
-	g_free(sheet);
-	theme = *name ? g_strdup(name) : NULL;
-	sheet = *js ? g_strdup(js) : NULL;
-	if (!sheet)
+	g_free(ui->theme);
+	g_free(ui->sheet);
+	ui->theme = *name ? g_strdup(name) : NULL;
+	ui->sheet = *js ? g_strdup(js) : NULL;
+	if (!ui->sheet)
 		js = "document.adoptedStyleSheets="
 		    "document.adoptedStyleSheets.filter(s=>!s.surfTheme)";
-	for (p = pages; p; p = p->next) {
+	for (p = ui->pages; p; p = p->next) {
 		t = p->data;
 		if (t->closing || (!g_str_has_prefix(t->url, "https://") &&
 		    !g_str_has_prefix(t->url, "http://")))
@@ -298,7 +348,6 @@ blank(cef_frame_t *frame)
 	    "document.documentElement.style.backgroundColor='#ffffff'");
 }
 
-static int forced;
 
 static void
 emulate(Tab *t, const char *commandname, const char *params)
@@ -357,7 +406,7 @@ scheme(void)
 	int fmt, night = 0;
 	char *style;
 	Atom type;
-	GList *p;
+	GList *p, *q;
 	Tab *t;
 
 	if (XGetWindowProperty(display, DefaultRootWindow(display), appearance,
@@ -435,19 +484,23 @@ scheme(void)
 	ctx->set_chrome_color_scheme(ctx, dark && !proxied ? CEF_COLOR_VARIANT_DARK :
 	    CEF_COLOR_VARIANT_LIGHT, 0);
 	DROP(&ctx->base);
-	for (p = pages; p; p = p->next) {
-		t = p->data;
-		if (t->closing)
-			continue;
-		media(t);
-		if (!strcmp(t->url, "about:blank") &&
-		    (frame = t->browser->get_main_frame(t->browser))) {
-			blank(frame);
-			DROP(frame);
+	for (q = windows; q; q = q->next) {
+		Surf *ui = q->data;
+
+		for (p = ui->pages; p; p = p->next) {
+			t = p->data;
+			if (t->closing)
+				continue;
+			media(t);
+			if (!strcmp(t->url, "about:blank") &&
+			    (frame = t->browser->get_main_frame(t->browser))) {
+				blank(frame);
+				DROP(frame);
+			}
 		}
+		refresh(ui);
+		paintmenu(ui);
 	}
-	refresh();
-	paintmenu();
 }
 
 static GdkFilterReturn
@@ -461,17 +514,19 @@ appearancechange(GdkXEvent *event, GdkEvent *unused, void *data)
 }
 
 static void
-watchtheme(void)
+watchtheme(Surf *ui)
 {
 	GdkWindow *root;
 
+	gtk_widget_set_name(ui->menu, "completion");
+	gtk_widget_set_name(ui->heading, "category");
+	gtk_widget_set_name(ui->tabs, "tabs");
+	gtk_widget_set_name(ui->status, "status");
+	if (folio)
+		return;
 	folio = gtk_css_provider_new();
-	gtk_style_context_add_provider_for_screen(gtk_widget_get_screen(win),
+	gtk_style_context_add_provider_for_screen(gtk_widget_get_screen(ui->win),
 	    GTK_STYLE_PROVIDER(folio), GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
-	gtk_widget_set_name(menu, "completion");
-	gtk_widget_set_name(heading, "category");
-	gtk_widget_set_name(tabs, "tabs");
-	gtk_widget_set_name(status, "status");
 	appearance = XInternAtom(display, "_SRS_APPEARANCE", False);
 	root = gdk_get_default_root_window();
 	gdk_window_set_events(root, gdk_window_get_events(root) |
@@ -481,12 +536,13 @@ watchtheme(void)
 }
 
 void
-script(const char *js)
+script(Surf *ui, const char *js)
 {
 	cef_string_t code;
 	cef_frame_t *frame;
 
-	if (!cur || !(frame = cur->browser->get_main_frame(cur->browser)))
+	if (!ui->cur ||
+	    !(frame = ui->cur->browser->get_main_frame(ui->cur->browser)))
 		return;
 	code = utf16(js);
 	frame->execute_java_script(frame, &code, NULL, 1);
@@ -495,16 +551,17 @@ script(const char *js)
 }
 
 static void
-load(const char *text, int tab)
+load(Surf *ui, const char *text, int tab)
 {
 	cef_string_t addr;
 	cef_frame_t *frame;
 	char *url;
 
 	url = resolve(text);
-	if (tab || !cur) {
-		newtab(url, tab == 2);
-	} else if ((frame = cur->browser->get_main_frame(cur->browser))) {
+	if (tab || !ui->cur) {
+		newtab(ui, url, tab == 2);
+	} else if ((frame =
+	    ui->cur->browser->get_main_frame(ui->cur->browser))) {
 		addr = utf16(url);
 		frame->load_url(frame, &addr);
 		cef_string_clear(&addr);
@@ -514,29 +571,33 @@ load(const char *text, int tab)
 }
 
 static Tab *
-lookup(cef_browser_t *browser)
+tabbyid(int id)
 {
-	GList *p;
+	GList *p, *q;
 	Tab *t;
 
-	for (p = pages; p; p = p->next) {
-		t = p->data;
-		if (browser->get_identifier(browser) ==
-		    t->browser->get_identifier(t->browser))
-			return t;
+	for (q = windows; q; q = q->next) {
+		Surf *owner = q->data;
+
+		for (p = owner->pages; p; p = p->next) {
+			t = p->data;
+			if (t->browser->get_identifier(t->browser) == id)
+				return t;
+		}
 	}
 	return NULL;
 }
 
+static Tab *
+lookup(cef_browser_t *browser)
+{
+	return tabbyid(browser->get_identifier(browser));
+}
+
 /* The tab strip and extension actions share one row. */
-static GtkWidget *strip, *pagesbox;
-static Tab *dragtab;
-static int dragstart, dragoffset, dragx;
-static unsigned int dragtimer;
 static char *addonpaths;
 static cef_registration_t *installs, *pins;
 static cef_preference_manager_t *addonprefs;
-static GHashTable *installed;
 static unsigned int addonidle;
 static GtkWidget *panel, *anchor, *nextbutton;
 static cef_browser_t *panelbrowser;
@@ -581,7 +642,7 @@ auxclosed(cef_life_span_handler_t *self, cef_browser_t *b)
 		}
 	}
 	DROP(b);
-	if (quitting && !pages && !panelhost && !auxwindows)
+	if (!windows && !auxwindows)
 		cef_quit_message_loop();
 }
 
@@ -604,8 +665,7 @@ auxbrowse(cef_request_handler_t *self, cef_browser_t *b, cef_frame_t *frame,
 	if (route) {
 		/* Apply Surf's popup rule to automatic install/welcome tabs too. */
 		if (gesture || panelhost)
-			g_idle_add_full(G_PRIORITY_DEFAULT_IDLE, opentab, url,
-			    g_free);
+			queueopen(panelowner ? panelowner : active, url);
 		else
 			g_free(url);
 		host = b->get_host(b);
@@ -678,21 +738,17 @@ iconready(cef_download_image_callback_t *self, const cef_string_t *url,
 	cef_binary_value_t *bitmap;
 	GdkPixbuf *pix;
 	Tab *t;
-	GList *p;
 	int w, h;
 	size_t size;
 
 	if (!image)
 		return;
-	for (p = pages; p; p = p->next) {
-		t = p->data;
-		if (t->closing || t->browser->get_identifier(t->browser) !=
-		    request->browser || t->serial != request->serial)
-			continue;
+	t = tabbyid(request->browser);
+	if (t && !t->closing && t->serial == request->serial) {
 		bitmap = image->get_as_bitmap(image, 1, CEF_COLOR_TYPE_RGBA_8888,
 		    CEF_ALPHA_TYPE_POSTMULTIPLIED, &w, &h);
 		if (!bitmap)
-			break;
+			goto done;
 		if (w > 0 && w <= 128 && h > 0 && h <= 128) {
 			size = w * h * 4;
 			pix = gdk_pixbuf_new(GDK_COLORSPACE_RGB, TRUE, 8, w, h);
@@ -707,21 +763,21 @@ iconready(cef_download_image_callback_t *self, const cef_string_t *url,
 			g_object_unref(pix);
 		}
 		DROP(bitmap);
-		break;
 	}
+done:
 	DROP(image);
 }
 
 static void
-favicon(cef_display_handler_t *self, cef_browser_t *b, cef_string_list_t urls)
+favicon(cef_display_handler_t *self, cef_browser_t *b, cef_string_list_t icons)
 {
 	Favicon *request;
 	cef_string_t url = { 0 };
 	Tab *t;
 
 	t = lookup(b);
-	if (t && !t->closing && !proxied && cef_string_list_size(urls) &&
-	    cef_string_list_value(urls, 0, &url)) {
+	if (t && !t->closing && !proxied && cef_string_list_size(icons) &&
+	    cef_string_list_value(icons, 0, &url)) {
 		request = g_new0(Favicon, 1);
 		request->callback.base = (cef_base_ref_counted_t)
 		    BASE(cef_download_image_callback_t);
@@ -750,6 +806,7 @@ hidepanel(void)
 static void
 panelclosed(void)
 {
+	Surf *ui = panelowner;
 	GtkWidget *button;
 	Addon *a;
 
@@ -762,26 +819,34 @@ panelclosed(void)
 	panelhost = NULL;
 	panelbrowser = NULL;
 	dismissing = 0;
-	if (!pages && !auxwindows) {
-		cef_quit_message_loop();
-	} else if (button && cur && !quitting && showtabs) {
+	panelowner = NULL;
+	if (!ui->pages) {
+		if (button && g_object_get_data(G_OBJECT(button), "owner") == ui)
+			button = NULL;
+		finish(ui);
+		ui = NULL;
+	}
+	if (button && !quitting) {
+		ui = g_object_get_data(G_OBJECT(button), "owner");
 		a = g_object_get_data(G_OBJECT(button), "addon");
-		showpanel(button, a->popup);
-	} else if (panelfocus && !quitting && !gtk_widget_get_visible(entry)) {
-		focus();
+		if (ui->cur && ui->showtabs && !ui->closing)
+			showpanel(ui, button, a->popup);
+	} else if (ui && panelfocus && !quitting && ui == active &&
+	    !gtk_widget_get_visible(ui->entry)) {
+		focus(ui);
 	}
 	panelfocus = 0;
 }
 
 static void
-placepanel(int width, int height)
+placepanel(Surf *ui, int width, int height)
 {
 	int x, y, right, top, w, h;
 
-	gdk_window_get_origin(gtk_widget_get_window(win), &x, &y);
-	w = gtk_widget_get_allocated_width(win);
-	h = gtk_widget_get_allocated_height(win);
-	gtk_widget_translate_coordinates(anchor, win,
+	gdk_window_get_origin(gtk_widget_get_window(ui->win), &x, &y);
+	w = gtk_widget_get_allocated_width(ui->win);
+	h = gtk_widget_get_allocated_height(ui->win);
+	gtk_widget_translate_coordinates(anchor, ui->win,
 	    gtk_widget_get_allocated_width(anchor),
 	    gtk_widget_get_allocated_height(anchor), &right, &top);
 	width = MIN(width, w);
@@ -811,7 +876,7 @@ panelresize(cef_display_handler_t *self, cef_browser_t *browser,
 			panelhost->set_auto_resize_enabled(panelhost, 1, &min,
 			    &panelmax);
 		}
-		placepanel(size->width, size->height);
+		placepanel(panelowner, size->width, size->height);
 	}
 	return 1;
 }
@@ -831,11 +896,18 @@ static int
 pageclick(cef_input_handler_t *self, cef_browser_t *browser,
     const cef_mouse_input_event_t *event)
 {
-	DROP(browser);
-	if (panelhost && event->type == CEF_MOUSE_EVENT_DOWN) {
-		panelfocus = 1;
-		hidepanel();
+	Tab *t;
+
+	if (event->type == CEF_MOUSE_EVENT_DOWN) {
+		t = lookup(browser);
+		if (t && !t->closing)
+			active = t->owner;
+		if (panelhost) {
+			panelfocus = panelowner == active;
+			hidepanel();
+		}
 	}
+	DROP(browser);
 	return 0;
 }
 
@@ -843,14 +915,14 @@ static gboolean
 blankclick(GtkWidget *w, GdkEventButton *ev, void *data)
 {
 	if (panelhost) {
-		panelfocus = 1;
+		panelfocus = panelowner == data;
 		hidepanel();
 	}
 	return FALSE;
 }
 
 static void
-showpanel(GtkWidget *button, const char *url)
+showpanel(Surf *ui, GtkWidget *button, const char *url)
 {
 	cef_browser_settings_t settings = { 0 };
 	cef_window_info_t info = { 0 };
@@ -859,18 +931,19 @@ showpanel(GtkWidget *button, const char *url)
 	XWindowAttributes attrs;
 
 	/* The popup resolves its active tab through Chromium, not GtkStack. */
-	if (cur->window)
-		cur->window->activate(cur->window);
+	if (ui->cur->window)
+		ui->cur->window->activate(ui->cur->window);
+	panelowner = ui;
 	anchor = button;
 	measurewidth = g_object_get_data(G_OBJECT(button), "store") != NULL;
 	panel = gtk_window_new(GTK_WINDOW_POPUP);
-	gtk_window_set_transient_for(GTK_WINDOW(panel), GTK_WINDOW(win));
-	gtk_widget_set_visual(panel, gtk_widget_get_visual(win));
+	gtk_window_set_transient_for(GTK_WINDOW(panel), GTK_WINDOW(ui->win));
+	gtk_widget_set_visual(panel, gtk_widget_get_visual(ui->win));
 	gtk_window_set_default_size(GTK_WINDOW(panel), 360, 480);
 	gtk_widget_realize(panel);
 	gtk_widget_add_events(panel, GDK_FOCUS_CHANGE_MASK);
 	gdk_window_add_filter(gtk_widget_get_window(panel), panelout, NULL);
-	placepanel(360, 480);
+	placepanel(ui, 360, 480);
 	gtk_widget_show(panel);
 	info.size = sizeof(info);
 	info.runtime_style = CEF_RUNTIME_STYLE_ALLOY;
@@ -889,7 +962,8 @@ showpanel(GtkWidget *button, const char *url)
 	if (!panelbrowser) {
 		gtk_widget_destroy(panel);
 		panel = anchor = NULL;
-		message("Cannot open extension popup");
+		panelowner = NULL;
+		message(ui, "Cannot open extension popup");
 		return;
 	}
 	panelhost = panelbrowser->get_host(panelbrowser);
@@ -900,10 +974,12 @@ showpanel(GtkWidget *button, const char *url)
 static gboolean
 addonpress(GtkWidget *button, GdkEventButton *ev, void *data)
 {
+	Surf *ui = g_object_get_data(G_OBJECT(button), "owner");
 	Addon *a = data;
 
-	if (ev->type != GDK_BUTTON_PRESS || !cur || cur->closing)
+	if (ev->type != GDK_BUTTON_PRESS || !ui->cur || ui->cur->closing)
 		return FALSE;
+	active = ui;
 	if (ev->button == 1 && a->popup && panelhost) {
 		if (anchor != button)
 			nextbutton = button;
@@ -913,16 +989,16 @@ addonpress(GtkWidget *button, GdkEventButton *ev, void *data)
 		return TRUE;
 	}
 	if (ev->button == 1 && a->popup)
-		showpanel(button, a->popup);
+		showpanel(ui, button, a->popup);
 	else if (ev->button == 1 || ev->button == 3)
-		newtab(a->options ? a->options : a->details, 0);
+		newtab(ui, a->options ? a->options : a->details, 0);
 	else
 		return FALSE;
 	return TRUE;
 }
 
 static GtkWidget *
-addbutton(const char *path, const char *id)
+addbutton(Surf *ui, const char *path, const char *id)
 {
 	GdkPixbuf *pix;
 	GtkWidget *button, *icon;
@@ -940,6 +1016,7 @@ addbutton(const char *path, const char *id)
 		    GTK_ICON_SIZE_MENU);
 	}
 	button = gtk_button_new();
+	g_object_set_data(G_OBJECT(button), "owner", ui);
 	gtk_widget_set_focus_on_click(button, FALSE);
 	gtk_widget_set_name(button, "addon");
 	gtk_widget_set_tooltip_text(button, a->name);
@@ -947,7 +1024,7 @@ addbutton(const char *path, const char *id)
 	g_object_set_data_full(G_OBJECT(button), "addon", a, addonfree);
 	g_signal_connect(button, "button-press-event",
 	    G_CALLBACK(addonpress), a);
-	gtk_box_pack_start(GTK_BOX(tabs), button, FALSE, FALSE, 0);
+	gtk_box_pack_start(GTK_BOX(ui->tabs), button, FALSE, FALSE, 0);
 	if (id)
 		g_object_set_data_full(G_OBJECT(button), "store",
 		    g_strdup(path), g_free);
@@ -1025,7 +1102,7 @@ removebutton(void *button)
 /* Keep an ID even when disabled or unpinned so only new installs get
  * pinned. Reuse the widget while its version directory is unchanged. */
 static int
-storebuttons(cef_dictionary_value_t *settings, cef_list_value_t *list)
+storebuttons(Surf *ui, cef_dictionary_value_t *settings, cef_list_value_t *list)
 {
 	cef_dictionary_value_t *ext;
 	cef_string_t id = { 0 };
@@ -1057,39 +1134,44 @@ storebuttons(cef_dictionary_value_t *settings, cef_list_value_t *list)
 		if (disabled) {
 			g_clear_pointer(&path, g_free);
 		} else if (!ispinned(list, &id)) {
-			if (installed && !g_hash_table_contains(installed, name)
-			    && list->set_string(list, list->get_size(list), &id))
+			if (ui->installed &&
+			    !g_hash_table_contains(ui->installed, name) &&
+			    list->set_string(list, list->get_size(list), &id))
 				changed = 1;
 			else
 				g_clear_pointer(&path, g_free);
 		}
 		cef_string_clear(&id);
-		button = installed ? g_hash_table_lookup(installed, name) : NULL;
+		button = ui->installed ?
+		    g_hash_table_lookup(ui->installed, name) : NULL;
 		if (path && button && !strcmp(path,
 		    g_object_get_data(G_OBJECT(button), "store"))) {
-			g_hash_table_steal_extended(installed, name, &old, NULL);
+			g_hash_table_steal_extended(ui->installed, name,
+			    &old, NULL);
 			g_free(old);
 		} else {
-			button = path ? addbutton(path, name) : NULL;
+			button = path ? addbutton(ui, path, name) : NULL;
 		}
 		g_hash_table_insert(buttons, name, button);
 		g_free(path);
 	}
 	cef_string_list_free(keys);
-	if (installed)
-		g_hash_table_unref(installed);
-	installed = buttons;
+	if (ui->installed)
+		g_hash_table_unref(ui->installed);
+	ui->installed = buttons;
 	return changed;
 }
 
 static gboolean
 syncbuttons(void *data)
 {
+	GList *p;
 	cef_preference_manager_t *prefs = data;
 	cef_dictionary_value_t *settings;
 	cef_string_t key, pin, error = { 0 };
 	cef_value_t *state, *value;
 	cef_list_value_t *list;
+	int changed = 0;
 
 	addonidle = 0;
 	if (quitting)
@@ -1100,7 +1182,11 @@ syncbuttons(void *data)
 	value = prefs->get_preference(prefs, &pin);
 	settings = state ? state->get_dictionary(state) : NULL;
 	list = value ? value->get_list(value) : NULL;
-	if (settings && list && storebuttons(settings, list)) {
+	if (settings && list) {
+		for (p = windows; p; p = p->next)
+			changed |= storebuttons(p->data, settings, list);
+	}
+	if (changed) {
 		if (!prefs->set_preference(prefs, &pin, value, &error))
 			warnx("cannot pin Chromium extension");
 		cef_string_clear(&error);
@@ -1127,7 +1213,7 @@ addonchanged(cef_preference_observer_t *self, const cef_string_t *key)
 }
 
 static void
-addbuttons(void)
+addbuttons(Surf *ui)
 {
 	static cef_preference_observer_t changes = {
 		.base = BASE(cef_preference_observer_t),
@@ -1142,8 +1228,14 @@ addbuttons(void)
 	if (addonpaths) {
 		paths = g_strsplit(addonpaths, ",", -1);
 		for (p = paths; *p; p++)
-			addbutton(*p, NULL);
+			addbutton(ui, *p, NULL);
 		g_strfreev(paths);
+	}
+	if (addonprefs) {
+		if (addonidle)
+			g_source_remove(addonidle);
+		syncbuttons(addonprefs);
+		return;
 	}
 	ctx = cef_request_context_get_global_context();
 	addonprefs = &ctx->base;
@@ -1166,8 +1258,6 @@ stopbuttons(void)
 		DROP(pins);
 	if (addonidle)
 		g_source_remove(addonidle);
-	if (installed)
-		g_hash_table_unref(installed);
 	if (addonprefs)
 		DROP(addonprefs);
 }
@@ -1249,15 +1339,16 @@ static gboolean
 drawtab(GtkWidget *widget, cairo_t *cr, void *data)
 {
 	Tab *t = data, *next;
+	Surf *ui = t->owner;
 	GList *pos;
 	const char *selected, *hover, *line, *ink, *name, *bg;
-	int w, h, x, y, active, hot;
+	int w, h, x, y, current, hot;
 
 	w = gtk_widget_get_allocated_width(widget);
 	h = gtk_widget_get_allocated_height(widget);
-	active = t == cur;
-	hot = t->hover || active;
-	pos = g_list_find(pages, t);
+	current = t == ui->cur;
+	hot = t->hover || current;
+	pos = g_list_find(ui->pages, t);
 	next = pos && pos->next ? pos->next->data : NULL;
 	line = dark ? "#505053" : "#c9c9ca";
 	hover = dark ? "#313135" : "#f2f2f3";
@@ -1266,7 +1357,7 @@ drawtab(GtkWidget *widget, cairo_t *cr, void *data)
 	ink = hot ? (dark ? "#f1f1f1" : "#3c4043") :
 	    dark ? "#bbbbbc" : "#6e7074";
 
-	bg = active ? selected : t->hover ? hover : stripcolor();
+	bg = current ? selected : t->hover ? hover : stripcolor();
 	paint(cr, stripcolor());
 	cairo_paint(cr);
 	if (t->pinned || hot) {
@@ -1280,7 +1371,7 @@ drawtab(GtkWidget *widget, cairo_t *cr, void *data)
 		} else {
 			cairo_new_path(cr);
 		}
-	} else if (!next || (next != cur && !next->hover)) {
+	} else if (!next || (next != ui->cur && !next->hover)) {
 		paint(cr, dark ? "#454549" : "#d0d0d1");
 		cairo_rectangle(cr, w - 1, (h - 12) / 2, 1, 12);
 		cairo_fill(cr);
@@ -1339,79 +1430,83 @@ drawtab(GtkWidget *widget, cairo_t *cr, void *data)
 }
 
 static int
-pincount(void)
+pincount(Surf *ui)
 {
 	GList *p;
 	int n = 0;
 
-	for (p = pages; p; p = p->next)
+	for (p = ui->pages; p; p = p->next)
 		if (((Tab *)p->data)->pinned)
 			n++;
 	return n;
 }
 
 static void
-movetab(Tab *t, int pos)
+movetab(Surf *ui, Tab *t, int pos)
 {
 	int pins, total;
 
-	pins = pincount();
-	total = g_list_length(pages);
+	pins = pincount(ui);
+	total = g_list_length(ui->pages);
 	pos = t->pinned ? CLAMP(pos, 0, pins - 1) : CLAMP(pos, pins, total - 1);
-	if (g_list_index(pages, t) == pos)
+	if (g_list_index(ui->pages, t) == pos)
 		return;
-	pages = g_list_remove(pages, t);
-	pages = g_list_insert(pages, t, pos);
-	gtk_box_reorder_child(GTK_BOX(pagesbox), t->button, pos);
-	gtk_widget_queue_draw(pagesbox);
+	ui->pages = g_list_remove(ui->pages, t);
+	ui->pages = g_list_insert(ui->pages, t, pos);
+	gtk_box_reorder_child(GTK_BOX(ui->pagesbox), t->button, pos);
+	gtk_widget_queue_draw(ui->pagesbox);
 }
 
 static void
-enddrag(void)
+enddrag(Surf *ui)
 {
-	if (dragtimer)
-		g_source_remove(dragtimer);
-	dragtimer = 0;
-	dragtab = NULL;
+	if (ui->dragtimer)
+		g_source_remove(ui->dragtimer);
+	ui->dragtimer = 0;
+	ui->dragtab = NULL;
 }
 
 /* Keep the grab point relative to the viewport as the button moves. */
 static void
-dragmove(void)
+dragmove(Surf *ui)
 {
 	GtkAdjustment *adj;
-	int width, x, first;
+	int width, x, base;
 
-	adj = gtk_scrolled_window_get_hadjustment(GTK_SCROLLED_WINDOW(strip));
-	width = gtk_widget_get_allocated_width(dragtab->button);
-	first = dragtab->pinned ? 0 : pincount();
-	x = dragx + gtk_adjustment_get_value(adj) - dragoffset - first * ROW;
-	movetab(dragtab, first + (int)floor((double)x / width + .5));
+	adj = gtk_scrolled_window_get_hadjustment(
+	    GTK_SCROLLED_WINDOW(ui->strip));
+	width = gtk_widget_get_allocated_width(ui->dragtab->button);
+	base = ui->dragtab->pinned ? 0 : pincount(ui);
+	x = ui->dragx + gtk_adjustment_get_value(adj) - ui->dragoffset -
+	    base * ROW;
+	movetab(ui, ui->dragtab, base + (int)floor((double)x / width + .5));
 }
 
 static gboolean
 dragscroll(void *data)
 {
+	Surf *ui = data;
 	GtkAdjustment *adj;
 	int offset, visible, limit, step = 0;
 
-	if (!dragtab || dragtab->closing || !showtabs) {
-		dragtimer = 0;
-		dragtab = NULL;
+	if (!ui->dragtab || ui->dragtab->closing || !ui->showtabs) {
+		ui->dragtimer = 0;
+		ui->dragtab = NULL;
 		return G_SOURCE_REMOVE;
 	}
-	adj = gtk_scrolled_window_get_hadjustment(GTK_SCROLLED_WINDOW(strip));
+	adj = gtk_scrolled_window_get_hadjustment(
+	    GTK_SCROLLED_WINDOW(ui->strip));
 	visible = gtk_adjustment_get_page_size(adj);
 	offset = gtk_adjustment_get_value(adj);
-	limit = dragtab->pinned ? pincount() * ROW :
+	limit = ui->dragtab->pinned ? pincount(ui) * ROW :
 	    gtk_adjustment_get_upper(adj);
-	if (dragx <= 12 && offset > 0)
+	if (ui->dragx <= 12 && offset > 0)
 		step = -MIN(ROW, offset);
-	else if (dragx >= visible - 12 && offset + visible < limit)
+	else if (ui->dragx >= visible - 12 && offset + visible < limit)
 		step = MIN(ROW, limit - offset - visible);
 	if (step) {
 		gtk_adjustment_set_value(adj, offset + step);
-		dragmove();
+		dragmove(ui);
 	}
 	return G_SOURCE_CONTINUE;
 }
@@ -1419,25 +1514,27 @@ dragscroll(void *data)
 static void
 reveal(GtkWidget *widget, GtkAllocation *rect, void *data)
 {
+	Surf *ui = data;
 	GtkAdjustment *adj;
 	GtkAllocation bounds;
 
-	if (!cur || !cur->button || !showtabs || dragtimer)
+	if (!ui->cur || !ui->cur->button || !ui->showtabs || ui->dragtimer)
 		return;
-	adj = gtk_scrolled_window_get_hadjustment(GTK_SCROLLED_WINDOW(strip));
-	gtk_widget_get_allocation(cur->button, &bounds);
+	adj = gtk_scrolled_window_get_hadjustment(
+	    GTK_SCROLLED_WINDOW(ui->strip));
+	gtk_widget_get_allocation(ui->cur->button, &bounds);
 	gtk_adjustment_clamp_page(adj, bounds.x, bounds.x + bounds.width);
 }
 
 static Tab *
-tabat(int x, int y, int *left)
+tabat(Surf *ui, int x, int y, int *left)
 {
 	GtkAllocation rect;
 	GList *p;
 	Tab *t, *hit = NULL;
 	int over, close;
 
-	for (p = pages; p; p = p->next) {
+	for (p = ui->pages; p; p = p->next) {
 		t = p->data;
 		gtk_widget_get_allocation(t->button, &rect);
 		over = y >= 0 && y < rect.height && x >= rect.x &&
@@ -1451,7 +1548,7 @@ tabat(int x, int y, int *left)
 		if (t->hover != over || t->hoverclose != close) {
 			t->hover = over;
 			t->hoverclose = close;
-			gtk_widget_queue_draw(pagesbox);
+			gtk_widget_queue_draw(ui->pagesbox);
 		}
 	}
 	return hit;
@@ -1460,6 +1557,7 @@ tabat(int x, int y, int *left)
 static gboolean
 tabevent(GtkWidget *widget, GdkEvent *ev, void *data)
 {
+	Surf *ui = data;
 	GtkAdjustment *adj;
 	Tab *t;
 	double x, y;
@@ -1467,53 +1565,56 @@ tabevent(GtkWidget *widget, GdkEvent *ev, void *data)
 
 	if (ev->type == GDK_GRAB_BROKEN || (ev->type == GDK_MOTION_NOTIFY &&
 	    !(ev->motion.state & GDK_BUTTON1_MASK)))
-		enddrag();
+		enddrag(ui);
 	if (!gdk_event_get_coords(ev, &x, &y))
 		return FALSE;
-	if (dragtab && (ev->type == GDK_MOTION_NOTIFY ||
+	if (ui->dragtab && (ev->type == GDK_MOTION_NOTIFY ||
 	    (ev->type == GDK_BUTTON_RELEASE && ev->button.button == 1))) {
-		if (dragtimer || gtk_drag_check_threshold(widget, dragstart, 0,
-		    x, 0)) {
-			dragx = x;
-			if (!dragtimer && ev->type == GDK_MOTION_NOTIFY)
-				dragtimer = g_timeout_add(60, dragscroll, NULL);
-			dragmove();
+		if (ui->dragtimer || gtk_drag_check_threshold(widget,
+		    ui->dragstart, 0, x, 0)) {
+			ui->dragx = x;
+			if (!ui->dragtimer && ev->type == GDK_MOTION_NOTIFY)
+				ui->dragtimer = g_timeout_add(60,
+				    dragscroll, ui);
+			dragmove(ui);
 		}
 		if (ev->type == GDK_BUTTON_RELEASE) {
-			enddrag();
-			reveal(NULL, NULL, NULL);
+			enddrag(ui);
+			reveal(NULL, NULL, ui);
 		}
 		return TRUE;
 	}
 	if (ev->type != GDK_BUTTON_PRESS && ev->type != GDK_ENTER_NOTIFY &&
 	    ev->type != GDK_LEAVE_NOTIFY && ev->type != GDK_MOTION_NOTIFY)
 		return FALSE;
-	adj = gtk_scrolled_window_get_hadjustment(GTK_SCROLLED_WINDOW(strip));
-	t = tabat(x + gtk_adjustment_get_value(adj),
+	adj = gtk_scrolled_window_get_hadjustment(
+	    GTK_SCROLLED_WINDOW(ui->strip));
+	t = tabat(ui, x + gtk_adjustment_get_value(adj),
 	    ev->type == GDK_LEAVE_NOTIFY ? -1 : y, &left);
 	if (!t || ev->type != GDK_BUTTON_PRESS)
 		return FALSE;
+	active = ui;
 	hidepanel();
 	if (!t->pinned && (ev->button.button == 2 ||
 	    (ev->button.button == 1 && t->hoverclose))) {
-		if (pages->next)
+		if (ui->pages->next)
 			closetab(t);
 		else
-			closeall();
+			closeone(ui);
 	} else if (ev->button.button == 1 && !t->closing) {
-		dragstart = x;
-		dragoffset = x + gtk_adjustment_get_value(adj) - left;
-		selecttab(t);
-		dragtab = t;
+		ui->dragstart = x;
+		ui->dragoffset = x + gtk_adjustment_get_value(adj) - left;
+		selecttab(ui, t);
+		ui->dragtab = t;
 	}
 	return TRUE;
 }
 
 static void
-addtab(Tab *t)
+addtab(Surf *ui, Tab *t)
 {
 	t->button = gtk_drawing_area_new();
-	gtk_box_pack_start(GTK_BOX(pagesbox), t->button, FALSE, FALSE, 0);
+	gtk_box_pack_start(GTK_BOX(ui->pagesbox), t->button, FALSE, FALSE, 0);
 	g_signal_connect(t->button, "draw", G_CALLBACK(drawtab), t);
 	gtk_widget_show(t->button);
 }
@@ -1521,114 +1622,125 @@ addtab(Tab *t)
 static gboolean
 tablabels(void *data)
 {
+	Surf *ui = data;
 	Tab *t;
 	GList *p;
 	int width, pins, normal;
 
-	pins = pincount();
-	normal = g_list_length(pages) - pins;
-	width = gtk_widget_get_allocated_width(strip) - pins * ROW;
+	if (ui->closing)
+		return G_SOURCE_REMOVE;
+	pins = pincount(ui);
+	normal = g_list_length(ui->pages) - pins;
+	width = gtk_widget_get_allocated_width(ui->strip) - pins * ROW;
 	width = CLAMP(width / MAX(1, normal), MINWIDTH, MAXWIDTH);
-	for (p = pages; p; p = p->next) {
+	for (p = ui->pages; p; p = p->next) {
 		t = p->data;
 		gtk_widget_set_size_request(t->button, t->pinned ? ROW : width,
 		    ROW);
 		gtk_widget_queue_draw(t->button);
 	}
-	reveal(NULL, NULL, NULL);
+	reveal(NULL, NULL, ui);
 	return G_SOURCE_REMOVE;
 }
 
 static void
 stripresize(GtkWidget *widget, GtkAllocation *rect, void *data)
 {
-	static int width;
+	Surf *ui = data;
 
-	if (width != rect->width) {
-		width = rect->width;
-		g_idle_add(tablabels, NULL);
+	if (ui->stripwidth != rect->width) {
+		ui->stripwidth = rect->width;
+		g_idle_add_full(G_PRIORITY_DEFAULT_IDLE, tablabels,
+		    g_rc_box_acquire(ui), g_rc_box_release);
 	}
 }
 
 static void
-topbar(GtkWidget *box)
+topbar(Surf *ui, GtkWidget *box)
 {
 	GtkWidget *events;
 
-	tabs = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
-	gtk_box_pack_start(GTK_BOX(box), tabs, FALSE, FALSE, 0);
+	ui->tabs = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+	gtk_box_pack_start(GTK_BOX(box), ui->tabs, FALSE, FALSE, 0);
 	/* Keep one input window above the scrolling, moving tab cells. */
 	events = gtk_event_box_new();
 	gtk_event_box_set_above_child(GTK_EVENT_BOX(events), TRUE);
 	gtk_widget_add_events(events, GDK_BUTTON_PRESS_MASK |
 	    GDK_BUTTON_RELEASE_MASK | GDK_ENTER_NOTIFY_MASK |
 	    GDK_LEAVE_NOTIFY_MASK | GDK_POINTER_MOTION_MASK);
-	g_signal_connect(events, "event", G_CALLBACK(tabevent), NULL);
-	gtk_box_pack_start(GTK_BOX(tabs), events, TRUE, TRUE, 0);
-	strip = gtk_scrolled_window_new(NULL, NULL);
-	gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(strip),
+	g_signal_connect(events, "event", G_CALLBACK(tabevent), ui);
+	gtk_box_pack_start(GTK_BOX(ui->tabs), events, TRUE, TRUE, 0);
+	ui->strip = gtk_scrolled_window_new(NULL, NULL);
+	gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(ui->strip),
 	    GTK_POLICY_EXTERNAL, GTK_POLICY_NEVER);
-	gtk_container_add(GTK_CONTAINER(events), strip);
-	pagesbox = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
-	gtk_container_add(GTK_CONTAINER(strip), pagesbox);
-	g_signal_connect(strip, "size-allocate", G_CALLBACK(stripresize), NULL);
-	g_signal_connect(pagesbox, "size-allocate", G_CALLBACK(reveal), NULL);
-	addbuttons();
-	gtk_widget_show_all(tabs);
-	gtk_widget_set_visible(tabs, showtabs);
+	gtk_container_add(GTK_CONTAINER(events), ui->strip);
+	ui->pagesbox = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+	gtk_container_add(GTK_CONTAINER(ui->strip), ui->pagesbox);
+	g_signal_connect(ui->strip, "size-allocate",
+	    G_CALLBACK(stripresize), ui);
+	g_signal_connect(ui->pagesbox, "size-allocate", G_CALLBACK(reveal), ui);
+	addbuttons(ui);
+	gtk_widget_show_all(ui->tabs);
+	gtk_widget_set_visible(ui->tabs, ui->showtabs);
 }
 
 static void
-refresh(void)
+refresh(Surf *ui)
 {
 	char *title;
 
-	if (!cur)
+	if (!ui->cur || ui->closing)
 		return;
 	title = g_strdup_printf("%s%s%s - surf", modes[private],
-	    private ? " " : "", *cur->title ? cur->title : cur->url);
-	gtk_window_set_title(GTK_WINDOW(win), title);
+	    private ? " " : "", *ui->cur->title ? ui->cur->title : ui->cur->url);
+	gtk_window_set_title(GTK_WINDOW(ui->win), title);
 	g_free(title);
-	XChangeProperty(display, xid, uri, XA_STRING, 8, PropModeReplace,
-	    (unsigned char *)cur->url, strlen(cur->url));
-	if (!timeout) {
-		gtk_widget_set_name(status, insert ? "insert" :
-		    passthrough ? "pass" : "status");
+	XChangeProperty(display, ui->xid, uri, XA_STRING, 8, PropModeReplace,
+	    (unsigned char *)ui->cur->url, strlen(ui->cur->url));
+	if (!ui->timeout) {
+		gtk_widget_set_name(ui->status, ui->insert ? "insert" :
+		    ui->passthrough ? "pass" : "status");
 		title = g_strdup_printf("%s%s%s", modes[private],
-		    private ? "  " : "", passthrough ? "PASSTHROUGH" :
-		    insert ? "INSERT" : cur->url);
-		gtk_label_set_text(GTK_LABEL(status), title);
+		    private ? "  " : "", ui->passthrough ? "PASSTHROUGH" :
+		    ui->insert ? "INSERT" : ui->cur->url);
+		gtk_label_set_text(GTK_LABEL(ui->status), title);
 		g_free(title);
-		gtk_widget_set_visible(status, (showstatus || insert || passthrough) &&
-		    !gtk_widget_get_visible(entry));
+		gtk_widget_set_visible(ui->status,
+		    (ui->showstatus || ui->insert || ui->passthrough) &&
+		    !gtk_widget_get_visible(ui->entry));
 	}
-	if (showtabs)
-		tablabels(NULL);
+	if (ui->showtabs)
+		tablabels(ui);
 }
 
 static gboolean
 dismiss(void *data)
 {
-	timeout = 0;
-	refresh();
+	Surf *ui = data;
+
+	ui->timeout = 0;
+	refresh(ui);
 	return G_SOURCE_REMOVE;
 }
 
 void
-message(const char *text)
+message(Surf *ui, const char *text)
 {
-	if (timeout)
-		g_source_remove(timeout);
-	gtk_widget_set_name(status, "message");
-	gtk_label_set_text(GTK_LABEL(status), text);
-	gtk_widget_show(status);
-	timeout = g_timeout_add(2700, dismiss, NULL);
+	if (ui->closing)
+		return;
+	if (ui->timeout)
+		g_source_remove(ui->timeout);
+	gtk_widget_set_name(ui->status, "message");
+	gtk_label_set_text(GTK_LABEL(ui->status), text);
+	gtk_widget_show(ui->status);
+	ui->timeout = g_timeout_add(2700, dismiss, ui);
 }
 
 static void
 address(cef_display_handler_t *self, cef_browser_t *browser,
     cef_frame_t *frame, const cef_string_t *url)
 {
+	Surf *ui;
 	Tab *t;
 
 	t = frame->is_main(frame) ? lookup(browser) : NULL;
@@ -1636,32 +1748,36 @@ address(cef_display_handler_t *self, cef_browser_t *browser,
 	DROP(browser);
 	if (!t)
 		return;
+	ui = t->owner;
 	g_free(t->url);
 	t->url = utf8(url);
 	t->serial++;
 	g_clear_object(&t->icon);
-	if (t == cur) {
-		hidepanel();
-		generation++;
-		insert = hinting = count = 0;
-		chord[0] = 0;
+	if (t == ui->cur) {
+		if (ui == panelowner)
+			hidepanel();
+		ui->generation++;
+		ui->insert = ui->hinting = ui->count = 0;
+		ui->chord[0] = 0;
 	}
-	refresh();
+	refresh(ui);
 }
 
 static void
 titlechanged(cef_display_handler_t *self, cef_browser_t *browser,
     const cef_string_t *title)
 {
+	Surf *ui;
 	Tab *t;
 
 	t = lookup(browser);
 	DROP(browser);
 	if (!t)
 		return;
+	ui = t->owner;
 	g_free(t->title);
 	t->title = utf8(title);
-	refresh();
+	refresh(ui);
 }
 
 static void
@@ -1673,65 +1789,67 @@ resize(GtkWidget *view, GtkAllocation *rect, Tab *t)
 }
 
 static void
-focus(void)
+focus(Surf *ui)
 {
-	if (!cur || cur->closing)
+	if (!ui->cur || ui->cur->closing || ui->closing)
 		return;
-	gtk_widget_grab_focus(cur->view);
-	cur->host->set_focus(cur->host, 1);
-	if (cur->window)
-		cur->window->activate(cur->window);
+	gtk_widget_grab_focus(ui->cur->view);
+	ui->cur->host->set_focus(ui->cur->host, 1);
+	if (ui->cur->window)
+		ui->cur->window->activate(ui->cur->window);
 }
 
 static void
-selecttab(Tab *t)
+selecttab(Surf *ui, Tab *t)
 {
-	if (!t || t->closing)
+	if (!t || t->closing || ui->closing)
 		return;
-	enddrag();
+	enddrag(ui);
 	hidepanel();
-	if (cur && cur != t && !cur->closing) {
-		cur->host->set_focus(cur->host, 0);
-		if (cur->window)
-			cur->window->hide(cur->window);
+	if (ui->cur && ui->cur != t && !ui->cur->closing) {
+		ui->cur->host->set_focus(ui->cur->host, 0);
+		if (ui->cur->window)
+			ui->cur->window->hide(ui->cur->window);
 	}
-	if (cur && cur != t && !cur->closing)
-		previous = cur;
-	generation++;
-	cur = t;
-	chord[0] = count = passthrough = insert = hinting = 0;
-	gtk_stack_set_visible_child(GTK_STACK(stack), t->view);
+	if (ui->cur && ui->cur != t && !ui->cur->closing)
+		ui->previous = ui->cur;
+	ui->generation++;
+	ui->cur = t;
+	ui->chord[0] = ui->count = ui->passthrough = 0;
+	ui->insert = ui->hinting = 0;
+	gtk_stack_set_visible_child(GTK_STACK(ui->stack), t->view);
 	if (t->window) {
 		XSync(display, False);
 		t->window->show(t->window);
 	}
-	refresh();
-	focus();
+	refresh(ui);
+	focus(ui);
 }
 
 static void
-newtab(const char *url, int background)
+newtab(Surf *ui, const char *url, int background)
 {
 	cef_browser_settings_t settings = { 0 };
 	cef_window_info_t info = { 0 };
 	cef_string_t addr;
 	Tab *t;
 
-	if (quitting)
+	if (quitting || ui->closing)
 		return;
 	t = g_new0(Tab, 1);
+	t->owner = ui;
 	t->view = gtk_drawing_area_new();
-	gtk_widget_set_visual(t->view, gtk_widget_get_visual(win));
+	gtk_widget_set_visual(t->view, gtk_widget_get_visual(ui->win));
 	gtk_widget_set_can_focus(t->view, TRUE);
-	gtk_container_add(GTK_CONTAINER(stack), t->view);
+	gtk_container_add(GTK_CONTAINER(ui->stack), t->view);
 	gtk_widget_show(t->view);
 	gtk_widget_realize(t->view);
 	info.size = sizeof(info);
 	info.runtime_style = private ? CEF_RUNTIME_STYLE_ALLOY :
 	    CEF_RUNTIME_STYLE_CHROME;
 	info.parent_window = GDK_WINDOW_XID(gtk_widget_get_window(t->view));
-	info.bounds.width = gtk_widget_get_allocated_width(stack);
-	info.bounds.height = gtk_widget_get_allocated_height(stack);
+	info.bounds.width = gtk_widget_get_allocated_width(ui->stack);
+	info.bounds.height = gtk_widget_get_allocated_height(ui->stack);
 	settings.size = sizeof(settings);
 	settings.javascript = nojs ? STATE_DISABLED : STATE_DEFAULT;
 	if (private) {
@@ -1761,7 +1879,7 @@ newtab(const char *url, int background)
 	}
 	documentstart(t);
 	media(t);
-	if (forced)
+	if (ui->forced)
 		emulate(t, "Emulation.setAutoDarkModeOverride",
 		    "{\"enabled\":true}");
 	if (initialzoom)
@@ -1769,16 +1887,16 @@ newtab(const char *url, int background)
 	XSync(cef_get_xdisplay(), False);
 	t->url = g_strdup(url);
 	t->title = g_strdup("");
-	pages = g_list_append(pages, t);
-	addtab(t);
+	ui->pages = g_list_append(ui->pages, t);
+	addtab(ui, t);
 	g_signal_connect(t->view, "size-allocate", G_CALLBACK(resize), t);
-	if (background && cur) {
+	if (background && ui->cur) {
 		if (t->window)
 			t->window->hide(t->window);
-		refresh();
-		focus();
+		refresh(ui);
+		focus(ui);
 	} else {
-		selecttab(t);
+		selecttab(ui, t);
 	}
 }
 
@@ -1794,6 +1912,7 @@ closetab(Tab *t)
 static void
 closed(cef_life_span_handler_t *self, cef_browser_t *browser)
 {
+	Surf *ui;
 	GList *p;
 	Tab *t, *next;
 
@@ -1807,16 +1926,18 @@ closed(cef_life_span_handler_t *self, cef_browser_t *browser)
 	DROP(browser);
 	if (!t)
 		return;
-	if (t == dragtab)
-		enddrag();
-	p = g_list_find(pages, t);
+	ui = t->owner;
+	if (t == ui->dragtab)
+		enddrag(ui);
+	p = g_list_find(ui->pages, t);
 	next = p->next ? p->next->data : p->prev ? p->prev->data : NULL;
-	pages = g_list_delete_link(pages, p);
-	if (previous == t)
-		previous = NULL;
-	if (cur == t) {
-		cur = NULL;
-		selecttab(next);
+	ui->pages = g_list_delete_link(ui->pages, p);
+	if (ui->previous == t)
+		ui->previous = NULL;
+	if (ui->cur == t) {
+		ui->cur = NULL;
+		if (!ui->closing)
+			selecttab(ui, next);
 	}
 	g_clear_object(&t->icon);
 	gtk_widget_destroy(t->button);
@@ -1827,41 +1948,37 @@ closed(cef_life_span_handler_t *self, cef_browser_t *browser)
 		DROP(&t->window->base.base);
 	DROP(t->host);
 	DROP(t->browser);
-	g_free(lastclosed);
-	lastclosed = t->url;
+	g_free(ui->lastclosed);
+	ui->lastclosed = t->url;
 	g_free(t->title);
 	g_free(t);
-	if (!pages) {
-		if (panelhost)
-			hidepanel();
-		if (!panelhost && !auxwindows)
-			cef_quit_message_loop();
-	} else {
-		refresh();
-	}
+	if (!ui->pages)
+		finish(ui);
+	else
+		refresh(ui);
 }
 
 static void
-tabpos(const char *arg, int move)
+tabpos(Surf *ui, const char *arg, int move)
 {
 	Tab *target;
 	GList *p;
 	char *end;
-	int first, last, total, pos;
+	int start, last, total, pos;
 	gint64 n;
 
-	total = g_list_length(pages);
-	pos = g_list_index(pages, cur);
-	first = move && !cur->pinned ? pincount() : 0;
-	last = move && cur->pinned ? pincount() - 1 : total - 1;
+	total = g_list_length(ui->pages);
+	pos = g_list_index(ui->pages, ui->cur);
+	start = move && !ui->cur->pinned ? pincount(ui) : 0;
+	last = move && ui->cur->pinned ? pincount(ui) - 1 : total - 1;
 	if (!move && !strcmp(arg, "last")) {
-		selecttab(previous);
+		selecttab(ui, ui->previous);
 		return;
 	}
 	if (!strcmp(arg, "+") || (!*arg && !move)) {
-		n = pos == last ? first : pos + 1;
+		n = pos == last ? start : pos + 1;
 	} else if (!strcmp(arg, "-")) {
-		n = pos == first ? last : pos - 1;
+		n = pos == start ? last : pos - 1;
 	} else if (!*arg || !strcmp(arg, "start")) {
 		n = 0;
 	} else if (!strcmp(arg, "end")) {
@@ -1869,59 +1986,60 @@ tabpos(const char *arg, int move)
 	} else {
 		n = g_ascii_strtoll(arg, &end, 10);
 		if (*end || !n) {
-			for (p = pages; p && !move; p = p->next) {
+			for (p = ui->pages; p && !move; p = p->next) {
 				target = p->data;
 				if (g_str_match_string(arg, target->title, TRUE)
 				    || g_str_match_string(arg, target->url, TRUE)) {
-					selecttab(target);
+					selecttab(ui, target);
 					return;
 				}
 			}
-			message("No matching tab");
+			message(ui, "No matching tab");
 			return;
 		}
 		n = n < 0 ? n + total : n - 1;
 	}
 	if (n < 0 || n >= total) {
-		message("No such tab");
+		message(ui, "No such tab");
 	} else if (move) {
-		enddrag();
-		movetab(cur, n);
-		refresh();
+		enddrag(ui);
+		movetab(ui, ui->cur, n);
+		refresh(ui);
 	} else {
-		target = g_list_nth_data(pages, n);
-		selecttab(target == cur && previous ? previous : target);
+		target = g_list_nth_data(ui->pages, n);
+		selecttab(ui, target == ui->cur && ui->previous ?
+		    ui->previous : target);
 	}
 }
 
 static void
-onlytab(void)
+onlytab(Surf *ui)
 {
 	GList *p, *next;
 
-	for (p = pages; p; p = next) {
+	for (p = ui->pages; p; p = next) {
 		next = p->next;
-		if (p->data != cur && !((Tab *)p->data)->pinned)
+		if (p->data != ui->cur && !((Tab *)p->data)->pinned)
 			closetab(p->data);
 	}
 }
 
 static void
-find(const char *text, int forward, int next)
+find(Surf *ui, const char *text, int forward, int next)
 {
 	cef_string_t term;
 
 	if (!text || !*text) {
-		cur->host->stop_finding(cur->host, 1);
+		ui->cur->host->stop_finding(ui->cur->host, 1);
 		return;
 	}
 	if (!next) {
-		g_free(lastfind);
-		lastfind = g_strdup(text);
-		findforward = forward;
+		g_free(ui->lastfind);
+		ui->lastfind = g_strdup(text);
+		ui->findforward = forward;
 	}
 	term = utf16(text);
-	cur->host->find(cur->host, &term, forward, 0, next);
+	ui->cur->host->find(ui->cur->host, &term, forward, 0, next);
 	cef_string_clear(&term);
 }
 
@@ -1930,10 +2048,6 @@ typedef struct {
 	char *name;
 	char *url;
 } Choice;
-
-static GArray *choices;
-static int quick, first;
-static char *prefix, *filter;
 
 static void
 freechoice(void *data)
@@ -1946,28 +2060,29 @@ freechoice(void *data)
 }
 
 static void
-offer(const char *name, const char *url)
+offer(void *data, const char *name, const char *url)
 {
+	Surf *ui = data;
 	Choice item;
 
-	item.text = g_strconcat(prefix, quick ? name : url, NULL);
+	item.text = g_strconcat(ui->prefix, ui->quick ? name : url, NULL);
 	item.name = g_strdup(name);
 	item.url = g_strdup(url);
-	g_array_append_val(choices, item);
-	nchoices++;
+	g_array_append_val(ui->choices, item);
+	ui->nchoices++;
 }
 
 static void
-paintmatch(GtkWidget *widget, const char *text)
+paintmatch(Surf *ui, GtkWidget *widget, const char *text)
 {
 	char *html, *before, *match, *after;
 	const char *p;
 	size_t len;
 
-	len = filter ? strlen(filter) : 0;
+	len = ui->filter ? strlen(ui->filter) : 0;
 	if (len) {
 		for (p = text; *p; p = g_utf8_next_char(p))
-			if (!g_ascii_strncasecmp(p, filter, len))
+			if (!g_ascii_strncasecmp(p, ui->filter, len))
 				break;
 		if (*p) {
 			before = g_markup_escape_text(text, p - text);
@@ -1988,43 +2103,44 @@ paintmatch(GtkWidget *widget, const char *text)
 }
 
 static void
-paintmenu(void)
+paintmenu(Surf *ui)
 {
 	Choice *c;
 	int i, n, visible;
 
-	if (!choices)
+	if (!ui->choices)
 		return;
-	visible = CLAMP(gtk_widget_get_allocated_height(win) / 42 - 1,
-	    3, (int)G_N_ELEMENTS(rows));
-	if (selected < first)
-		first = MAX(0, selected);
-	if (selected >= first + visible)
-		first = selected - visible + 1;
-	for (i = 0; i < (int)G_N_ELEMENTS(rows); i++) {
-		n = i + first;
-		if (i >= visible || n >= nchoices) {
-			gtk_widget_hide(rows[i]);
+	visible = CLAMP(gtk_widget_get_allocated_height(ui->win) / 42 - 1,
+	    3, (int)G_N_ELEMENTS(ui->rows));
+	if (ui->selected < ui->first)
+		ui->first = MAX(0, ui->selected);
+	if (ui->selected >= ui->first + visible)
+		ui->first = ui->selected - visible + 1;
+	for (i = 0; i < (int)G_N_ELEMENTS(ui->rows); i++) {
+		n = i + ui->first;
+		if (i >= visible || n >= ui->nchoices) {
+			gtk_widget_hide(ui->rows[i]);
 			continue;
 		}
-		c = &g_array_index(choices, Choice, n);
-		paintmatch(names[i], c->name);
-		paintmatch(urls[i], c->url);
-		gtk_widget_set_name(rows[i], selected == n ? "sel" :
+		c = &g_array_index(ui->choices, Choice, n);
+		paintmatch(ui, ui->names[i], c->name);
+		paintmatch(ui, ui->urls[i], c->url);
+		gtk_widget_set_name(ui->rows[i], ui->selected == n ? "sel" :
 		    n % 2 ? "even" : "odd");
-		gtk_widget_show_all(rows[i]);
+		gtk_widget_show_all(ui->rows[i]);
 	}
-	if (nchoices) {
-		gtk_widget_set_size_request(menu, -1,
-		    gtk_widget_get_allocated_height(win) / 2 - 20);
-		gtk_widget_show(heading);
+	if (ui->nchoices) {
+		gtk_widget_set_size_request(ui->menu, -1,
+		    gtk_widget_get_allocated_height(ui->win) / 2 - 20);
+		gtk_widget_show(ui->heading);
 	}
-	gtk_widget_set_visible(menu, nchoices > 0 && gtk_widget_get_visible(entry));
+	gtk_widget_set_visible(ui->menu, ui->nchoices > 0 &&
+	    gtk_widget_get_visible(ui->entry));
 }
 
 /* Open qutebrowser's index read-only. It remains the owner of its history. */
 static void
-qhistory(const char *query)
+qhistory(Surf *ui, const char *query)
 {
 	sqlite3_stmt *stmt;
 	sqlite3 *db;
@@ -2052,11 +2168,12 @@ qhistory(const char *query)
 		if (!url || !title || !g_utf8_validate(url, -1, NULL) ||
 		    !g_utf8_validate(title, -1, NULL) || strpbrk(url, "\r\n"))
 			continue;
-		for (i = 0; i < nchoices; i++)
-			if (!strcmp(g_array_index(choices, Choice, i).url, url))
+		for (i = 0; i < ui->nchoices; i++)
+			if (!strcmp(g_array_index(ui->choices, Choice,
+			    i).url, url))
 				break;
-		if (i == nchoices)
-			offer(*title ? title : url, url);
+		if (i == ui->nchoices)
+			offer(ui, *title ? title : url, url);
 	}
 	sqlite3_finalize(stmt);
 done:
@@ -2086,7 +2203,7 @@ history(const Tab *t)
 }
 
 static void
-recent(const char *filter)
+recent(Surf *ui, const char *query)
 {
 	FILE *fp;
 	char *buf, **lines, *title, *url;
@@ -2095,7 +2212,7 @@ recent(const char *filter)
 
 	if (private)
 		return;
-	qhistory(filter);
+	qhistory(ui, query);
 	if (!(fp = fopen(historyfile, "r")))
 		return;
 	if (fseek(fp, -65536L, SEEK_END) < 0)
@@ -2113,41 +2230,42 @@ recent(const char *filter)
 		if (!g_str_has_prefix(url, "https://") &&
 		    !g_str_has_prefix(url, "http://"))
 			continue;
-		if (*filter && !g_str_match_string(filter, url, TRUE))
+		if (*query && !g_str_match_string(query, url, TRUE))
 			continue;
 		title = strchr(url, ' ');
 		if (title)
 			*title++ = '\0';
-		for (j = 0; j < nchoices; j++)
-			if (!strcmp(g_array_index(choices, Choice, j).url, url))
+		for (j = 0; j < ui->nchoices; j++)
+			if (!strcmp(g_array_index(ui->choices, Choice,
+			    j).url, url))
 				break;
-		if (j == nchoices)
-			offer(title && *title ? title : url, url);
+		if (j == ui->nchoices)
+			offer(ui, title && *title ? title : url, url);
 	}
 	g_strfreev(lines);
 	g_free(buf);
 }
 
 static void
-tablist(const char *filter)
+tablist(Surf *ui, const char *query)
 {
 	GList *p;
 	Tab *t;
 	char index[16];
 	int i;
 
-	for (p = pages, i = 1; p; p = p->next, i++) {
+	for (p = ui->pages, i = 1; p; p = p->next, i++) {
 		t = p->data;
 		g_snprintf(index, sizeof(index), "%d", i);
-		if (!*filter || g_str_has_prefix(index, filter) ||
-		    g_str_match_string(filter, t->title, TRUE) ||
-		    g_str_match_string(filter, t->url, TRUE))
-			offer(index, *t->title ? t->title : t->url);
+		if (!*query || g_str_has_prefix(index, query) ||
+		    g_str_match_string(query, t->title, TRUE) ||
+		    g_str_match_string(query, t->url, TRUE))
+			offer(ui, index, *t->title ? t->title : t->url);
 	}
 }
 
 static void
-suggest(const char *text)
+suggest(Surf *ui, const char *text)
 {
 	static const Key verbs[] = {
 		{ "open", "Open a URL or search" },
@@ -2159,6 +2277,7 @@ suggest(const char *text)
 		{ "history", "Browse history" },
 		{ "tab-focus", "Switch tabs" },
 		{ "tab-move", "Move a tab" },
+		{ "window", "Open a new window" },
 		{ "incog", "Open a private window" },
 		{ "tor", "Open a Tor window" },
 		{ "i2p", "Open an I2P window" },
@@ -2179,83 +2298,87 @@ suggest(const char *text)
 		{ "session-save", "Save this session" },
 		{ "session-load", "Open saved tabs" },
 		{ "restart", "Restart Surf and restore tabs" },
-		{ "quit", "Close Surf" }
+		{ "quit", "Close this window" }
 	};
 	size_t i;
 
-	prefix = ":";
-	quick = 1;
-	gtk_label_set_text(GTK_LABEL(heading), "Commands");
+	ui->prefix = ":";
+	ui->quick = 1;
+	gtk_label_set_text(GTK_LABEL(ui->heading), "Commands");
 	for (i = 0; i < G_N_ELEMENTS(verbs); i++)
 		if (g_str_has_prefix(verbs[i].key, text))
-			offer(verbs[i].key, verbs[i].cmd);
+			offer(ui, verbs[i].key, verbs[i].cmd);
 }
 
 static void
 changed(GtkEntry *e, void *data)
 {
+	Surf *ui = data;
 	const char *s, *arg;
 
-	if (cycling)
+	if (ui->cycling)
 		return;
-	g_array_set_size(choices, 0);
-	g_clear_pointer(&filter, g_free);
-	first = 0;
-	nchoices = 0;
-	selected = -1;
+	g_array_set_size(ui->choices, 0);
+	g_clear_pointer(&ui->filter, g_free);
+	ui->first = 0;
+	ui->nchoices = 0;
+	ui->selected = -1;
 	s = gtk_entry_get_text(e);
-	quick = g_str_has_prefix(s, ":quickmark-load ") ||
+	ui->quick = g_str_has_prefix(s, ":quickmark-load ") ||
 	    g_str_has_prefix(s, ":quickmark-del ");
-	gtk_label_set_text(GTK_LABEL(heading), quick ? "Quickmarks" :
+	gtk_label_set_text(GTK_LABEL(ui->heading), ui->quick ? "Quickmarks" :
 	    g_str_has_prefix(s, ":tab-") ? "Tabs" :
 	    g_str_has_prefix(s, ":bookmark-") ? "Bookmarks" :
 	    g_str_has_prefix(s, ":history") ? "History" : "Open");
 	if (g_str_has_prefix(s, ":tab-select ") ||
 	    g_str_has_prefix(s, ":tab-focus ")) {
-		quick = 1;
-		prefix = ":tab-focus ";
-		tablist(strchr(s, ' ') + 1);
+		ui->quick = 1;
+		ui->prefix = ":tab-focus ";
+		tablist(ui, strchr(s, ' ') + 1);
 	} else if (g_str_has_prefix(s, ":history ")) {
-		prefix = ":open ";
-		recent(strchr(s, ' ') + 1);
-	} else if (quick || g_str_has_prefix(s, ":open ") ||
+		ui->prefix = ":open ";
+		recent(ui, strchr(s, ' ') + 1);
+	} else if (ui->quick || g_str_has_prefix(s, ":open ") ||
 	    g_str_has_prefix(s, ":bookmark-load ")) {
 		arg = strchr(s, ' ') + 1;
 		if (g_str_has_prefix(arg, "-t ") || g_str_has_prefix(arg, "-b "))
 			arg += 3;
-		prefix = g_strndup(s, arg - s);
-		if (!private && (quick || g_str_has_prefix(s, ":open ")))
-			marklist(arg, offer);
-		if (!private && !quick)
-			bookmarklist(arg, offer);
+		ui->prefix = g_strndup(s, arg - s);
+		if (!private && (ui->quick || g_str_has_prefix(s, ":open ")))
+			marklist(arg, offer, ui);
+		if (!private && !ui->quick)
+			bookmarklist(arg, offer, ui);
 		if (g_str_has_prefix(s, ":open "))
-			recent(arg);
-		g_free(prefix);
+			recent(ui, arg);
+		g_free(ui->prefix);
 	} else if (*s == ':' && (!strchr(s, ' ') ||
 	    g_str_has_prefix(s, ":ext "))) {
-		suggest(s + 1);
-	} else if ((*s == '/' || *s == '?') && cur) {
-		find(s + 1, *s == '/', 0);
+		suggest(ui, s + 1);
+	} else if ((*s == '/' || *s == '?') && ui->cur) {
+		find(ui, s + 1, *s == '/', 0);
 	}
 	arg = strchr(s, ' ');
 	if (!arg && *s == ':')
-		filter = g_strdup(s + 1);
+		ui->filter = g_strdup(s + 1);
 	if (arg) {
 		arg++;
 		if (g_str_has_prefix(arg, "-t ") || g_str_has_prefix(arg, "-b "))
 			arg += 3;
-		filter = g_strdup(arg);
+		ui->filter = g_strdup(arg);
 	}
-	paintmenu();
+	paintmenu(ui);
 }
 
 static int
 setfocus(cef_focus_handler_t *self, cef_browser_t *browser,
     cef_focus_source_t reason)
 {
+	Tab *t;
 	int deny;
 
-	deny = gtk_widget_get_visible(entry) || (cur && lookup(browser) != cur);
+	t = lookup(browser);
+	deny = t && (gtk_widget_get_visible(t->owner->entry) ||
+	    t != t->owner->cur);
 	DROP(browser);
 	return deny;
 }
@@ -2263,27 +2386,31 @@ setfocus(cef_focus_handler_t *self, cef_browser_t *browser,
 static gboolean
 forwardkey(GtkWidget *widget, GdkEventKey *event, void *data)
 {
-	gtk_widget_event(entry, (GdkEvent *)event);
+	Surf *ui = data;
+
+	gtk_widget_event(ui->entry, (GdkEvent *)event);
 	return TRUE;
 }
 
 static gboolean
 entryfocus(void *data)
 {
-	if (cur && gtk_widget_get_visible(entry)) {
-		gtk_widget_grab_focus(entry);
-		gdk_window_ensure_native(gtk_widget_get_window(bar));
-		gtk_editable_set_position(GTK_EDITABLE(entry), -1);
-		XSetInputFocus(display, GDK_WINDOW_XID(gtk_widget_get_window(bar)),
+	Surf *ui = data;
+
+	if (!ui->closing && ui == active && ui->cur &&
+	    gtk_widget_get_visible(ui->entry)) {
+		gtk_entry_grab_focus_without_selecting(GTK_ENTRY(ui->entry));
+		gdk_window_ensure_native(gtk_widget_get_window(ui->bar));
+		XSetInputFocus(display,
+		    GDK_WINDOW_XID(gtk_widget_get_window(ui->bar)),
 		    RevertToParent, CurrentTime);
 		XFlush(display);
 	}
 	return G_SOURCE_REMOVE;
 }
 
-static char *cmdfile, *draft, *killbuf;
+static char *cmdfile;
 static GQueue commands = G_QUEUE_INIT;
-static GList *cursor;
 
 static void
 remember(const char *s)
@@ -2298,8 +2425,17 @@ remember(const char *s)
 	    strpbrk(s, "\r\n") || !g_strcmp0(commands.tail ?
 	    commands.tail->data : NULL, s))
 		return;
-	if (commands.length == 100)
+	if (commands.length == 100) {
+		GList *p;
+
+		for (p = windows; p; p = p->next) {
+			Surf *ui = p->data;
+
+			if (ui->cursor == commands.head)
+				ui->cursor = NULL;
+		}
 		g_free(g_queue_pop_head(&commands));
+	}
 	line = g_strdup(s);
 	g_queue_push_tail(&commands, line);
 }
@@ -2332,32 +2468,33 @@ commandfile(int save)
 }
 
 static void
-recall(int prev)
+recall(Surf *ui, int prev)
 {
 	GList *p;
 	const char *s;
 
-	if (!cursor) {
+	if (!ui->cursor) {
 		if (!prev)
 			return;
-		g_free(draft);
-		draft = g_strdup(gtk_entry_get_text(GTK_ENTRY(entry)));
+		g_free(ui->draft);
+		ui->draft = g_strdup(gtk_entry_get_text(GTK_ENTRY(ui->entry)));
 	}
-	for (p = !cursor ? commands.tail : prev ? cursor->prev : cursor->next;
-	    p; p = prev ? p->prev : p->next) {
+	p = !ui->cursor ? commands.tail :
+	    prev ? ui->cursor->prev : ui->cursor->next;
+	for (; p; p = prev ? p->prev : p->next) {
 		s = p->data;
-		if (g_str_has_prefix(s, draft))
+		if (g_str_has_prefix(s, ui->draft))
 			break;
 	}
 	if (prev && !p)
 		return;
-	cursor = p;
-	gtk_entry_set_text(GTK_ENTRY(entry), p ? p->data : draft);
-	gtk_editable_set_position(GTK_EDITABLE(entry), -1);
+	ui->cursor = p;
+	gtk_entry_set_text(GTK_ENTRY(ui->entry), p ? p->data : ui->draft);
+	gtk_editable_set_position(GTK_EDITABLE(ui->entry), -1);
 }
 
 static int
-linekey(GdkEventKey *ev)
+linekey(Surf *ui, GdkEventKey *ev)
 {
 	GtkEditable *edit;
 	GtkMovementStep step;
@@ -2370,21 +2507,21 @@ linekey(GdkEventKey *ev)
 	key = gdk_keyval_to_lower(ev->keyval);
 	if (!ctrl && !alt)
 		return 0;
-	edit = GTK_EDITABLE(entry);
-	s = gtk_entry_get_text(GTK_ENTRY(entry));
+	edit = GTK_EDITABLE(ui->entry);
+	s = gtk_entry_get_text(GTK_ENTRY(ui->entry));
 	pos = gtk_editable_get_position(edit);
-	end = gtk_entry_get_text_length(GTK_ENTRY(entry));
+	end = gtk_entry_get_text_length(GTK_ENTRY(ui->entry));
 	start = *s && strchr(":/?", *s) ? 1 : 0;
 	if (ctrl && (key == GDK_KEY_p || key == GDK_KEY_n)) {
-		recall(key == GDK_KEY_p);
+		recall(ui, key == GDK_KEY_p);
 	} else if (ctrl && (key == GDK_KEY_a || key == GDK_KEY_e)) {
 		gtk_editable_set_position(edit, key == GDK_KEY_a ? start : end);
 	} else if (key == GDK_KEY_b || key == GDK_KEY_f) {
 		step = alt ? GTK_MOVEMENT_WORDS : GTK_MOVEMENT_LOGICAL_POSITIONS;
-		g_signal_emit_by_name(entry, "move-cursor", step,
+		g_signal_emit_by_name(ui->entry, "move-cursor", step,
 		    key == GDK_KEY_b ? -1 : 1, FALSE);
-	} else if (ctrl && key == GDK_KEY_y && killbuf) {
-		gtk_editable_insert_text(edit, killbuf, -1, &pos);
+	} else if (ctrl && key == GDK_KEY_y && ui->killbuf) {
+		gtk_editable_insert_text(edit, ui->killbuf, -1, &pos);
 		gtk_editable_set_position(edit, pos);
 	} else if (ctrl && key == GDK_KEY_h) {
 		if (pos > start)
@@ -2410,12 +2547,12 @@ linekey(GdkEventKey *ev)
 			}
 		}
 		if (start < end) {
-			g_free(killbuf);
-			killbuf = gtk_editable_get_chars(edit, start, end);
+			g_free(ui->killbuf);
+			ui->killbuf = gtk_editable_get_chars(edit, start, end);
 			gtk_editable_delete_text(edit, start, end);
 		}
 	} else if (alt && (key == GDK_KEY_d || key == GDK_KEY_BackSpace)) {
-		g_signal_emit_by_name(entry, "delete-from-cursor",
+		g_signal_emit_by_name(ui->entry, "delete-from-cursor",
 		    GTK_DELETE_WORD_ENDS, key == GDK_KEY_d ? 1 : -1);
 	} else {
 		return 0;
@@ -2424,47 +2561,54 @@ linekey(GdkEventKey *ev)
 }
 
 static void
-prompt(const char *text)
+prompt(Surf *ui, const char *text)
 {
 	char *line;
 
-	cursor = NULL;
-	if (timeout) {
-		g_source_remove(timeout);
-		timeout = 0;
+	ui->cursor = NULL;
+	if (ui->timeout) {
+		g_source_remove(ui->timeout);
+		ui->timeout = 0;
 	}
-	cur->host->set_focus(cur->host, 0);
-	gtk_widget_hide(status);
-	gtk_widget_show_all(bar);
-	gtk_widget_grab_focus(entry);
-	g_idle_add(entryfocus, NULL);
+	ui->cur->host->set_focus(ui->cur->host, 0);
+	gtk_widget_hide(ui->status);
+	gtk_widget_show_all(ui->bar);
+	gtk_entry_grab_focus_without_selecting(GTK_ENTRY(ui->entry));
+	g_idle_add_full(G_PRIORITY_DEFAULT_IDLE, entryfocus,
+	    g_rc_box_acquire(ui), g_rc_box_release);
 	if (g_str_has_prefix(text, ":open-current")) {
 		line = g_strconcat(":open", text + strlen(":open-current"),
-		    " ", cur->url, NULL);
+		    " ", ui->cur->url, NULL);
 	} else {
 		line = g_strdup(text);
 	}
-	gtk_entry_set_text(GTK_ENTRY(entry), line);
-	gtk_editable_set_position(GTK_EDITABLE(entry), -1);
+	gtk_entry_set_text(GTK_ENTRY(ui->entry), line);
+	gtk_editable_set_position(GTK_EDITABLE(ui->entry), -1);
 	g_free(line);
 }
 
 static gboolean
 editkey(GtkWidget *widget, GdkEventKey *event, void *data)
 {
+	Surf *ui = data;
 	char *s;
 	int dir, key;
 
-	if (!gtk_widget_get_visible(entry))
+	if (!gtk_widget_get_visible(ui->entry))
 		return FALSE;
-	if (linekey(event))
+	if (linekey(ui, event))
 		return TRUE;
 	key = event->keyval;
 	if (event->state & GDK_CONTROL_MASK) {
-		if ((key == GDK_KEY_c || key == GDK_KEY_C) && selected >= 0) {
+		if ((key == GDK_KEY_c || key == GDK_KEY_C) &&
+		    ui->selected >= 0) {
+			Choice *item;
+
+			item = &g_array_index(ui->choices, Choice,
+			    ui->selected);
 			gtk_clipboard_set_text(gtk_clipboard_get(key == GDK_KEY_C ?
 			    GDK_SELECTION_PRIMARY : GDK_SELECTION_CLIPBOARD),
-			    g_array_index(choices, Choice, selected).url, -1);
+			    item->url, -1);
 			return TRUE;
 		}
 		if (key == GDK_KEY_bracketleft)
@@ -2474,106 +2618,176 @@ editkey(GtkWidget *widget, GdkEventKey *event, void *data)
 		else if (key == GDK_KEY_i)
 			key = GDK_KEY_Tab;
 	}
-	if (!nchoices && (key == GDK_KEY_Up || key == GDK_KEY_Down)) {
-		recall(key == GDK_KEY_Up);
+	if (!ui->nchoices && (key == GDK_KEY_Up || key == GDK_KEY_Down)) {
+		recall(ui, key == GDK_KEY_Up);
 		return TRUE;
 	}
 	if (key == GDK_KEY_Page_Down || key == GDK_KEY_Page_Up ||
 	    key == GDK_KEY_Tab || key == GDK_KEY_ISO_Left_Tab ||
 	    key == GDK_KEY_Up || key == GDK_KEY_Down) {
-		if (!nchoices)
+		if (!ui->nchoices)
 			return TRUE;
 		dir = key == GDK_KEY_Tab || key == GDK_KEY_Down ? 1 : -1;
 		if (key == GDK_KEY_Page_Down || key == GDK_KEY_Page_Up)
 			dir = (key == GDK_KEY_Page_Down ? 1 : -1) *
-			    MIN(nchoices, (int)G_N_ELEMENTS(rows));
-		if (selected < 0 && dir < 0)
-			selected = 0;
-		selected = (selected + dir + nchoices) % nchoices;
-		paintmenu();
-		cycling = 1;
-		gtk_entry_set_text(GTK_ENTRY(entry),
-		    g_array_index(choices, Choice, selected).text);
-		gtk_editable_set_position(GTK_EDITABLE(entry), -1);
-		cycling = 0;
+			    MIN(ui->nchoices, (int)G_N_ELEMENTS(ui->rows));
+		if (ui->selected < 0 && dir < 0)
+			ui->selected = 0;
+		ui->selected = (ui->selected + dir + ui->nchoices) %
+		    ui->nchoices;
+		paintmenu(ui);
+		ui->cycling = 1;
+		gtk_entry_set_text(GTK_ENTRY(ui->entry),
+		    g_array_index(ui->choices, Choice, ui->selected).text);
+		gtk_editable_set_position(GTK_EDITABLE(ui->entry), -1);
+		ui->cycling = 0;
 		return TRUE;
 	}
 	if (key != GDK_KEY_Escape && key != GDK_KEY_Return &&
 	    key != GDK_KEY_KP_Enter)
 		return FALSE;
-	s = g_strdup(gtk_entry_get_text(GTK_ENTRY(entry)));
+	s = g_strdup(gtk_entry_get_text(GTK_ENTRY(ui->entry)));
 	if (key != GDK_KEY_Escape)
 		remember(s);
-	gtk_widget_hide(bar);
-	gtk_widget_hide(entry);
-	gtk_widget_hide(menu);
-	focus();
-	refresh();
+	gtk_widget_hide(ui->bar);
+	gtk_widget_hide(ui->entry);
+	gtk_widget_hide(ui->menu);
+	focus(ui);
+	refresh(ui);
 	if (key == GDK_KEY_Escape) {
 		if (*s == '/' || *s == '?')
-			find(NULL, 0, 0);
+			find(ui, NULL, 0, 0);
 	} else if (*s == ':') {
-		command(s + 1);
+		command(ui, s + 1);
 	} else if (*s == '/' || *s == '?') {
-		find(s + 1, *s == '/', 0);
+		find(ui, s + 1, *s == '/', 0);
 	} else if (*s) {
-		load(s, 0);
+		load(ui, s, 0);
 	}
 	g_free(s);
 	return TRUE;
 }
 
+static void
+savetabs(Surf *ui, GString *buf)
+{
+	GList *p;
+	Tab *t;
+
+	for (p = ui->pages; p; p = p->next) {
+		t = p->data;
+		if (t->closing || strpbrk(t->url, "\r\n"))
+			continue;
+		if (t->pinned)
+			g_string_append_printf(buf, "%c\t%s\n",
+			    t == ui->cur ? 'P' : 'p', t->url);
+		else
+			g_string_append_printf(buf, "%s%s\n",
+			    t == ui->cur && p->next ? "a\t" : "", t->url);
+	}
+}
+
+static void
+windowflags(Surf *ui, const char *flags)
+{
+	if (!flags || strlen(flags) != 4)
+		return;
+	ui->showtabs = flags[0] == '1';
+	ui->showstatus = flags[1] == '1';
+	ui->forced = flags[2] == '1';
+	gtk_widget_set_visible(ui->tabs, ui->showtabs);
+	if (flags[3] == '1')
+		gtk_window_fullscreen(GTK_WINDOW(ui->win));
+	else
+		gtk_window_unfullscreen(GTK_WINDOW(ui->win));
+}
+
+/* A window header separates groups of tabs. W marks the focused window
+ * on restart. Sessions without headers still load into one window. */
+static void
+restoretabs(Surf *ui, char **lines)
+{
+	Surf *front = NULL;
+	Tab *selected = NULL;
+	int i;
+	char *line;
+
+	for (i = 0; (line = lines[i]); i++) {
+		if (g_str_has_prefix(line, "w\t") ||
+		    g_str_has_prefix(line, "W\t")) {
+			if (selected)
+				selecttab(ui, selected);
+			else if (ui->cur)
+				refresh(ui);
+			selected = NULL;
+			if (i && ui->pages && lines[i + 1] && *lines[i + 1])
+				ui = window(0);
+			if (*line == 'W')
+				front = ui;
+			windowflags(ui, line + 2);
+		} else if (g_str_has_prefix(line, "p\t") ||
+		    g_str_has_prefix(line, "P\t")) {
+			load(ui, line + 2, 1);
+			ui->cur->pinned = 1;
+			movetab(ui, ui->cur, pincount(ui) - 1);
+			if (*line == 'P')
+				selected = ui->cur;
+		} else if (g_str_has_prefix(line, "a\t")) {
+			load(ui, line + 2, 1);
+			selected = ui->cur;
+		} else if (*line) {
+			load(ui, line, 1);
+		}
+	}
+	if (selected)
+		selecttab(ui, selected);
+	else
+		refresh(ui);
+	if (front) {
+		active = front;
+		gtk_window_present(GTK_WINDOW(front->win));
+		focus(front);
+	}
+}
+
 static int
-session(int save)
+session(Surf *ui, int save)
 {
 	GString *buf;
 	GList *p;
-	Tab *t, *active = NULL;
+	Surf *w;
 	char *file, *data, **lines;
-	int i, ok = 1;
+	int full, ok = 1;
 
 	if (private)
 		return 0;
 	file = g_build_filename(g_get_user_config_dir(), "surf", "session", NULL);
 	if (save) {
 		buf = g_string_new(NULL);
-		for (p = pages; p; p = p->next) {
-			t = p->data;
-			if (strpbrk(t->url, "\r\n"))
+		for (p = windows; p; p = p->next) {
+			w = p->data;
+			if (w->closing)
 				continue;
-			if (t->pinned)
-				g_string_append_printf(buf, "%c\t%s\n",
-				    t == cur ? 'P' : 'p', t->url);
-			else
-				g_string_append_printf(buf, "%s%s\n",
-				    t == cur && p->next ? "a\t" : "", t->url);
+			if (restarting) {
+				full = gdk_window_get_state(
+				    gtk_widget_get_window(w->win)) &
+				    GDK_WINDOW_STATE_FULLSCREEN;
+				g_string_append_printf(buf, "%c\t%d%d%d%d\n",
+				    w == ui ? 'W' : 'w', !!w->showtabs,
+				    !!w->showstatus, !!w->forced, !!full);
+			} else if (buf->len) {
+				g_string_append(buf, "w\t\n");
+			}
+			savetabs(w, buf);
 		}
 		ok = g_file_set_contents_full(file, buf->str, buf->len,
 		    G_FILE_SET_CONTENTS_CONSISTENT, 0600, NULL);
 		if (!ok)
-			message("Cannot save session");
+			message(ui, "Cannot save session");
 		g_string_free(buf, TRUE);
 	} else if (g_file_get_contents(file, &data, NULL, NULL)) {
 		lines = g_strsplit(data, "\n", -1);
-		for (i = 0; lines[i]; i++) {
-			if (g_str_has_prefix(lines[i], "p\t") ||
-			    g_str_has_prefix(lines[i], "P\t")) {
-				load(lines[i] + 2, 1);
-				cur->pinned = 1;
-				movetab(cur, pincount() - 1);
-				if (*lines[i] == 'P')
-					active = cur;
-			} else if (g_str_has_prefix(lines[i], "a\t")) {
-				load(lines[i] + 2, 1);
-				active = cur;
-			} else if (*lines[i]) {
-				load(lines[i], 1);
-			}
-		}
-		if (active)
-			selecttab(active);
-		else
-			refresh();
+		restoretabs(ui, lines);
 		g_strfreev(lines);
 		g_free(data);
 	}
@@ -2581,14 +2795,81 @@ session(int save)
 	return ok;
 }
 
+/* Wait for Chromium to release every child window before destroying GTK. */
 static void
-closeall(void)
+finish(Surf *ui)
+{
+	ui->closing = 1;
+	if (panelowner == ui) {
+		hidepanel();
+		return;
+	}
+	if (nextbutton && g_object_get_data(G_OBJECT(nextbutton), "owner") == ui)
+		nextbutton = NULL;
+	windows = g_list_remove(windows, ui);
+	if (active == ui)
+		active = windows ? windows->data : NULL;
+	enddrag(ui);
+	if (ui->timeout)
+		g_source_remove(ui->timeout);
+	if (ui->installed)
+		g_hash_table_unref(ui->installed);
+	gdk_window_remove_filter(gtk_widget_get_window(ui->win), property, ui);
+	gtk_widget_destroy(ui->win);
+	g_array_unref(ui->choices);
+	g_free(ui->filter);
+	g_free(ui->draft);
+	g_free(ui->killbuf);
+	g_free(ui->lastclosed);
+	g_free(ui->lastfind);
+	g_free(ui->theme);
+	g_free(ui->sheet);
+	g_rc_box_release(ui);
+	if (!windows && !auxwindows)
+		cef_quit_message_loop();
+}
+
+static void
+closewindow(Surf *ui)
+{
+	GList *p;
+
+	ui->closing = 1;
+	if (panelowner == ui)
+		hidepanel();
+	gtk_widget_hide(ui->win);
+	for (p = ui->pages; p; p = p->next)
+		closetab(p->data);
+}
+
+static void
+closeone(Surf *ui)
+{
+	GList *p;
+	Surf *other;
+
+	if (ui->closing || quitting)
+		return;
+	for (p = windows; p; p = p->next) {
+		other = p->data;
+		if (other != ui && !other->closing) {
+			if (active == ui)
+				active = other;
+			closewindow(ui);
+			return;
+		}
+	}
+	closeall(ui);
+}
+
+static void
+closeall(Surf *ui)
 {
 	GList *p;
 
 	if (quitting)
 		return;
-	if (!session(1) && restarting) {
+	if (!session(ui, 1) && restarting) {
 		restarting = 0;
 		return;
 	}
@@ -2604,8 +2885,9 @@ closeall(void)
 		host->close_browser(host, 1);
 		DROP(host);
 	}
-	for (p = pages; p; p = p->next)
-		closetab(p->data);
+	for (p = windows; p; p = p->next)
+		if (!((Surf *)p->data)->closing)
+			closewindow(p->data);
 }
 
 const char *
@@ -2638,7 +2920,7 @@ restorejs(void)
 }
 
 static void
-toggle(int js)
+toggle(Surf *ui, int js)
 {
 	cef_request_context_t *ctx;
 	cef_string_t url;
@@ -2647,19 +2929,19 @@ toggle(int js)
 	GUri *parsed;
 	char *origin, *msg;
 
-	parsed = g_uri_parse(cur->url, G_URI_FLAGS_ENCODED, NULL);
+	parsed = g_uri_parse(ui->cur->url, G_URI_FLAGS_ENCODED, NULL);
 	if (!parsed || !g_uri_get_host(parsed) ||
 	    (strcmp(g_uri_get_scheme(parsed), "https") &&
 	    strcmp(g_uri_get_scheme(parsed), "http"))) {
 		if (parsed)
 			g_uri_unref(parsed);
-		message("Open a website to change site settings");
+		message(ui, "Open a website to change site settings");
 		return;
 	}
 	origin = g_uri_join(G_URI_FLAGS_ENCODED, g_uri_get_scheme(parsed),
 	    NULL, g_uri_get_host(parsed), g_uri_get_port(parsed), "/", NULL, NULL);
 	g_uri_unref(parsed);
-	ctx = cur->host->get_request_context(cur->host);
+	ctx = ui->cur->host->get_request_context(ui->cur->host);
 	type = js ? CEF_CONTENT_SETTING_TYPE_JAVASCRIPT :
 	    CEF_CONTENT_SETTING_TYPE_IMAGES;
 	url = utf16(origin);
@@ -2680,67 +2962,77 @@ toggle(int js)
 	DROP(&ctx->base);
 	msg = g_strdup_printf("%s %s for %s", js ? "JavaScript" : "Images",
 	    block ? "off" : "on", origin);
-	message(msg);
+	message(ui, msg);
 	g_free(msg);
 	g_free(origin);
-	cur->browser->reload(cur->browser);
+	ui->cur->browser->reload(ui->cur->browser);
 }
 
 static void
-darkmode(void)
+darkmode(Surf *ui)
 {
 	GList *p;
 	Tab *t;
 
-	forced = !forced;
-	for (p = pages; p; p = p->next) {
+	ui->forced = !ui->forced;
+	for (p = ui->pages; p; p = p->next) {
 		t = p->data;
 		if (!t->closing)
 			emulate(t, "Emulation.setAutoDarkModeOverride",
-			    forced ? "{\"enabled\":true}" : "{}");
+			    ui->forced ? "{\"enabled\":true}" : "{}");
 	}
 }
+
+typedef struct {
+	Surf *owner;
+	int tab;
+} Paste;
 
 static void
 pasted(GtkClipboard *cb, const char *text, void *data)
 {
-	if (text && cur)
-		load(text, GPOINTER_TO_INT(data));
+	Paste *paste = data;
+	Surf *ui = paste->owner;
+
+	if (text && !ui->closing && ui->cur)
+		load(ui, text, paste->tab);
+	g_rc_box_release(ui);
+	g_free(paste);
 }
 
 static void
-copytext(const char *text, int primary)
+copytext(Surf *ui, const char *text, int primary)
 {
 	GdkAtom atom;
 
 	atom = primary ? GDK_SELECTION_PRIMARY : GDK_SELECTION_CLIPBOARD;
 	gtk_clipboard_set_text(gtk_clipboard_get(atom), text, -1);
-	message(primary ? "Copied to primary selection" : "Copied");
+	message(ui, primary ? "Copied to primary selection" : "Copied");
 }
 
 static void
-yank(const char *arg)
+yank(Surf *ui, const char *arg)
 {
 	GUri *url;
 	char *value, *addr;
 	int primary;
 
 	primary = !strcmp(arg, "-s") || g_str_has_suffix(arg, " -s");
-	url = g_uri_parse(cur->url, G_URI_FLAGS_ENCODED, NULL);
+	url = g_uri_parse(ui->cur->url, G_URI_FLAGS_ENCODED, NULL);
 	addr = url ? g_uri_to_string_partial(url, G_URI_HIDE_USERINFO) :
-	    g_strdup(cur->url);
+	    g_strdup(ui->cur->url);
 	if (g_str_has_prefix(arg, "title"))
-		value = g_strdup(cur->title);
+		value = g_strdup(ui->cur->title);
 	else if (g_str_has_prefix(arg, "domain") && url && g_uri_get_host(url))
 		value = g_uri_join(G_URI_FLAGS_ENCODED, g_uri_get_scheme(url),
 		    NULL, g_uri_get_host(url), g_uri_get_port(url), "", NULL, NULL);
 	else if (g_str_has_prefix(arg, "inline"))
-		value = g_strdup_printf("[%s](%s)", cur->title, addr);
+		value = g_strdup_printf("[%s](%s)", ui->cur->title, addr);
 	else if (g_str_has_prefix(arg, "pretty-url"))
 		value = g_uri_unescape_string(addr, NULL);
 	else
 		value = NULL;
-	copytext(value && g_utf8_validate(value, -1, NULL) ? value : addr,
+	copytext(ui, value && g_utf8_validate(value, -1, NULL) ? value : addr,
 	    primary);
 	if (url)
 		g_uri_unref(url);
@@ -2749,7 +3041,7 @@ yank(const char *arg)
 }
 
 static void
-navigate(const char *arg)
+navigate(Surf *ui, const char *arg)
 {
 	char *js;
 	int tab, prev;
@@ -2788,20 +3080,20 @@ navigate(const char *arg)
 		    "s.slice(m.index+m[0].length);location.assign(u.href);"
 		    "return}})()", *arg == 'i' ? "+1n" : "-1n");
 	} else {
-		message("Unknown navigation");
+		message(ui, "Unknown navigation");
 		return;
 	}
-	script(js);
+	script(ui, js);
 	g_free(js);
 }
 
 static void
-saveurl(const char *url)
+saveurl(Surf *ui, const char *url)
 {
 	cef_string_t addr;
 
 	addr = utf16(url);
-	cur->host->start_download(cur->host, &addr);
+	ui->cur->host->start_download(ui->cur->host, &addr);
 	cef_string_clear(&addr);
 }
 
@@ -2817,20 +3109,21 @@ wipe(char *s, size_t n)
 }
 
 typedef struct {
-	unsigned int generation;
+	Surf *owner;
+	unsigned int epoch;
 	int proton;
 } Fill;
 
 static int
-mainfocus(void)
+mainfocus(Surf *ui)
 {
 	cef_frame_t *f;
 	int ok;
 
-	if (!cur || cur->closing || gtk_widget_get_visible(entry) ||
-	    !g_str_has_prefix(cur->url, "https://"))
+	if (!ui->cur || ui->cur->closing || gtk_widget_get_visible(ui->entry) ||
+	    !g_str_has_prefix(ui->cur->url, "https://"))
 		return 0;
-	f = cur->browser->get_focused_frame(cur->browser);
+	f = ui->cur->browser->get_focused_frame(ui->cur->browser);
 	if (!f)
 		return 0;
 	ok = f->is_main(f);
@@ -2839,13 +3132,13 @@ mainfocus(void)
 }
 
 static void
-literalkey(const char *arg)
+literalkey(Surf *ui, const char *arg)
 {
 	cef_key_event_t ev = { 0 };
 	cef_browser_host_t *h;
 	gunichar ch;
 
-	h = cur->host;
+	h = ui->cur->host;
 	ev.size = sizeof(ev);
 	if (!strcmp(arg, "<Tab>")) {
 		ev.windows_key_code = 9;
@@ -2874,6 +3167,7 @@ static void
 filled(GObject *obj, GAsyncResult *res, void *data)
 {
 	Fill *fill = data;
+	Surf *ui = fill->owner;
 	GSubprocess *proc;
 	char *line, *next, *out = NULL;
 	size_t n;
@@ -2881,40 +3175,42 @@ filled(GObject *obj, GAsyncResult *res, void *data)
 	proc = G_SUBPROCESS(obj);
 	if (!g_subprocess_communicate_utf8_finish(proc, res, &out, NULL, NULL) ||
 	    !g_subprocess_get_successful(proc)) {
-		message("Password helper cancelled or unavailable");
-	} else if (out && fill->generation == generation && mainfocus()) {
+		message(ui, "Password helper cancelled or unavailable");
+	} else if (out && ui == active && fill->epoch == ui->generation &&
+	    mainfocus(ui)) {
 		for (line = out; line && *line; line = next) {
 			next = strchr(line, '\n');
 			if (next)
 				*next++ = '\0';
 			n = strlen(line);
 			if (fill->proton && g_str_has_prefix(line, "jseval -q "))
-				script(line + 10);
+				script(ui, line + 10);
 			else if (!fill->proton && g_str_has_prefix(line, "fake-key "))
-				literalkey(line + 9);
+				literalkey(ui, line + 9);
 			else if (!strcmp(line, "mode-enter insert"))
-				command("insert");
+				command(ui, "insert");
 			wipe(line, n);
 		}
 	} else {
-		message("Fill cancelled after page change");
+		message(ui, "Fill cancelled after page change");
 	}
 	if (out)
 		wipe(out, strlen(out));
 	g_free(out);
+	g_rc_box_release(ui);
 	g_free(fill);
 }
 
 static void
-fillform(int proton, int otp)
+fillform(Surf *ui, int proton, int otp)
 {
 	GSubprocessLauncher *launcher;
 	GSubprocess *proc;
 	Fill *fill;
 	char *path;
 
-	if (!mainfocus()) {
-		message("Select an HTTPS page in the main frame");
+	if (!mainfocus(ui)) {
+		message(ui, "Select an HTTPS page in the main frame");
 		return;
 	}
 	path = proton ? g_build_filename(g_get_user_config_dir(), "qutebrowser",
@@ -2922,25 +3218,26 @@ fillform(int proton, int otp)
 	    g_strdup("/usr/share/qutebrowser/userscripts/qute-pass");
 	launcher = g_subprocess_launcher_new(G_SUBPROCESS_FLAGS_STDOUT_PIPE |
 	    G_SUBPROCESS_FLAGS_STDERR_SILENCE);
-	g_subprocess_launcher_setenv(launcher, "QUTE_URL", cur->url, TRUE);
+	g_subprocess_launcher_setenv(launcher, "QUTE_URL", ui->cur->url, TRUE);
 	g_subprocess_launcher_setenv(launcher, "QUTE_FIFO", "/dev/stdout", TRUE);
 	proc = g_subprocess_launcher_spawn(launcher, NULL, path,
 	    otp ? "totp" : NULL, NULL);
 	g_object_unref(launcher);
 	g_free(path);
 	if (!proc) {
-		message("Cannot start password helper");
+		message(ui, "Cannot start password helper");
 		return;
 	}
 	fill = g_new0(Fill, 1);
-	fill->generation = ++generation;
+	fill->owner = g_rc_box_acquire(ui);
+	fill->epoch = ++ui->generation;
 	fill->proton = proton;
 	g_subprocess_communicate_utf8_async(proc, NULL, NULL, filled, fill);
 	g_object_unref(proc);
 }
 
 void
-command(const char *text)
+command(Surf *ui, const char *text)
 {
 	static const Key scroll[] = {
 		{ "up", "scrollBy(0,-innerHeight/10)" },
@@ -2964,19 +3261,19 @@ command(const char *text)
 	size_t i;
 	int tab, bg, primary;
 
-	if (!cur || cur->closing || !*text)
+	if (quitting || ui->closing || !ui->cur || ui->cur->closing || !*text)
 		return;
 	if (strchr(":/?", *text)) {
-		prompt(text);
+		prompt(ui, text);
 		return;
 	}
 	for (i = 0; i < G_N_ELEMENTS(scroll); i++)
 		if (!strcmp(text, scroll[i].key)) {
-			script(scroll[i].cmd);
+			script(ui, scroll[i].cmd);
 			return;
 		}
-	b = cur->browser;
-	h = cur->host;
+	b = ui->cur->browser;
+	h = ui->cur->host;
 	cmd = g_strndup(text, strcspn(text, " "));
 	arg = text + strlen(cmd);
 	arg += strspn(arg, " ");
@@ -2984,54 +3281,58 @@ command(const char *text)
 	bg = !strcmp(arg, "-b") || g_str_has_prefix(arg, "-b ");
 #define IS(x) (!strcmp(cmd, x))
 	if (IS("incog") || IS("tor") || IS("i2p")) {
-		openwindow(cmd, arg);
+		openwindow(ui, cmd, arg);
 	} else if ((IS("open") || IS("o")) &&
 	    (!strcmp(arg, "-p") || g_str_has_prefix(arg, "-p "))) {
-		openwindow("incog", arg + 2);
+		openwindow(ui, "incog", arg + 2);
 	} else if (private && (g_str_has_prefix(cmd, "quickmark-") ||
 	    g_str_has_prefix(cmd, "bookmark-") || IS("history") ||
 	    IS("go") || IS("ext") || IS("extensions") || IS("w") ||
-	    IS("session-save") || IS("session-load") || IS("restart"))) {
-		message("Unavailable in private windows");
+	    IS("session-save") || IS("session-load") || IS("restart") ||
+	    IS("window"))) {
+		message(ui, "Unavailable in private windows");
 	} else if (proxied && (IS("mpv") || IS("zotero") || IS("rss") ||
 	    IS("hint-image") || IS("hint-download") || IS("hint-zotero"))) {
-		message("External network actions are off in proxy windows");
+		message(ui, "External network actions are off in proxy windows");
+	} else if (IS("window")) {
+		load(window(0), arg, 1);
 	} else if (IS("open") || IS("o") || IS("tabnew") || IS("bookmark-load")) {
 		if (tab || bg)
 			arg += 2 + strspn(arg + 2, " ");
-		load(arg, bg ? 2 : tab || IS("tabnew"));
+		load(ui, arg, bg ? 2 : tab || IS("tabnew"));
 	} else if (IS("history") || IS("bookmark-list")) {
-		prompt(IS("history") ? ":history " : ":bookmark-load ");
+		prompt(ui, IS("history") ? ":history " : ":bookmark-load ");
 	} else if (IS("quickmark-load") || IS("go")) {
 		s = markget(tab && arg[2] ? arg + 3 : arg);
 		if (s)
-			load(s, tab);
+			load(ui, s, tab);
 		else
-			message("Quickmark not found");
+			message(ui, "Quickmark not found");
 		g_free(s);
 	} else if (IS("quickmark-save") || IS("quickmark-del")) {
-		if (markset(arg, IS("quickmark-del") ? NULL : cur->url))
-			message(IS("quickmark-del") ? "Quickmark removed" :
+		if (markset(arg, IS("quickmark-del") ? NULL : ui->cur->url))
+			message(ui, IS("quickmark-del") ? "Quickmark removed" :
 			    "Quickmark saved");
 		else
-			message("Cannot update quickmark");
+			message(ui, "Cannot update quickmark");
 	} else if (IS("bookmark-add")) {
-		message(bookmark(cur->url) ? "Bookmark saved" : "Cannot bookmark");
+		message(ui, bookmark(ui->cur->url) ?
+		    "Bookmark saved" : "Cannot bookmark");
 	} else if (IS("ext") || IS("extensions")) {
 		s = extcmd(arg);
-		message(s);
+		message(ui, s);
 		g_free(s);
 	} else if (IS("back")) {
 		b->go_back(b);
 	} else if (IS("forward")) {
 		b->go_forward(b);
 	} else if (IS("navigate")) {
-		navigate(arg);
+		navigate(ui, arg);
 	} else if (IS("download")) {
-		saveurl(cur->url);
+		saveurl(ui, ui->cur->url);
 	} else if (IS("view-source")) {
-		s = g_strconcat("view-source:", cur->url, NULL);
-		newtab(s, 0);
+		s = g_strconcat("view-source:", ui->cur->url, NULL);
+		newtab(ui, s, 0);
 		g_free(s);
 	} else if (IS("reload") && strcmp(arg, "-f")) {
 		b->reload(b);
@@ -3040,273 +3341,291 @@ command(const char *text)
 	} else if (IS("stop")) {
 		b->stop_load(b);
 	} else if (IS("tab-next") || IS("tab-prev")) {
-		tabpos(IS("tab-next") ? "+" : "-", 0);
+		tabpos(ui, IS("tab-next") ? "+" : "-", 0);
 	} else if (IS("tab-focus") || IS("tab-select") || IS("tab-move")) {
-		tabpos(arg, IS("tab-move"));
+		tabpos(ui, arg, IS("tab-move"));
 	} else if (IS("tab-only")) {
-		onlytab();
+		onlytab(ui);
 	} else if (IS("tab-clone")) {
-		newtab(cur->url, 0);
+		newtab(ui, ui->cur->url, 0);
 	} else if (IS("tab-pin")) {
-		cur->pinned = !cur->pinned;
-		tabpos(cur->pinned ? "start" : "end", 1);
-		message(cur->pinned ? "Tab pinned" : "Tab unpinned");
+		ui->cur->pinned = !ui->cur->pinned;
+		tabpos(ui, ui->cur->pinned ? "start" : "end", 1);
+		message(ui, ui->cur->pinned ? "Tab pinned" : "Tab unpinned");
 	} else if (IS("home")) {
-		load("about:blank", 0);
+		load(ui, "about:blank", 0);
 	} else if (IS("tab-mute")) {
 		h->set_audio_muted(h, !h->is_audio_muted(h));
 	} else if (IS("tab-close")) {
-		if (pages->next) {
+		if (ui->pages->next) {
 			Tab *old;
 
-			old = cur;
-			if (!strcmp(arg, "-o") && pages->data != cur)
-				tabpos("-", 0);
+			old = ui->cur;
+			if (!strcmp(arg, "-o") && ui->pages->data != ui->cur)
+				tabpos(ui, "-", 0);
 			closetab(old);
 		} else {
-			closeall();
+			closeone(ui);
 		}
-	} else if (IS("undo") && lastclosed) {
-		load(lastclosed, 1);
+	} else if (IS("undo") && ui->lastclosed) {
+		load(ui, ui->lastclosed, 1);
 	} else if (IS("insert")) {
-		insert = 1;
-		refresh();
+		ui->insert = 1;
+		refresh(ui);
 	} else if (IS("focus-input")) {
-		script("(()=>{for(const e of document.querySelectorAll("
+		script(ui, "(()=>{for(const e of document.querySelectorAll("
 		    "'input:not([type=hidden]),textarea,[contenteditable]'))"
 		    "if(e.offsetWidth&&!e.disabled&&!e.readOnly){"
 		    "e.focus();break}})()");
 	} else if (IS("passthrough")) {
-		passthrough = 1;
-		refresh();
+		ui->passthrough = 1;
+		refresh(ui);
 	} else if (IS("search")) {
-		find(arg, 1, 0);
+		find(ui, arg, 1, 0);
 	} else if (IS("prev") || IS("next") ||
 	    IS("search-next") || IS("search-prev")) {
-		find(lastfind, IS("next") || IS("search-next") ?
-		    findforward : !findforward, 1);
+		find(ui, ui->lastfind, IS("next") || IS("search-next") ?
+		    ui->findforward : !ui->findforward, 1);
 	} else if (IS("zoom") && *arg) {
 		zoom = g_ascii_strtod(arg, &end);
 		if ((!*end || !strcmp(end, "%")) && zoom >= 25 && zoom <= 500)
 			h->set_zoom_level(h, log(zoom / 100) / log(1.2));
 		else
-			message("Zoom must be between 25% and 500%");
+			message(ui, "Zoom must be between 25% and 500%");
 	} else if (IS("zoom-in") || IS("zoom-out") || IS("zoom-reset") ||
 	    IS("zoom")) {
 		zoom = h->get_zoom_level(h);
 		h->set_zoom_level(h, IS("zoom-reset") || IS("zoom") ? 0 :
 		    zoom + (IS("zoom-in") ? 1 : -1));
 	} else if (IS("yank")) {
-		yank(arg);
+		yank(ui, arg);
 	} else if (IS("paste")) {
+		Paste *paste;
+
+		paste = g_new(Paste, 1);
+		paste->owner = g_rc_box_acquire(ui);
+		paste->tab = tab;
 		primary = !strcmp(arg, "-s") || g_str_has_suffix(arg, " -s");
 		gtk_clipboard_request_text(gtk_clipboard_get(primary ?
 		    GDK_SELECTION_PRIMARY : GDK_SELECTION_CLIPBOARD),
-		    pasted, GINT_TO_POINTER(tab));
+		    pasted, paste);
 	} else if (IS("print")) {
 		h->print(h);
 	} else if (IS("style-toggle")) {
-		styles = !styles;
+		ui->styles = !ui->styles;
 		b->reload(b);
 	} else if (IS("inspector") && inspector) {
 		info.size = sizeof(info);
 		settings.size = sizeof(settings);
 		h->show_dev_tools(h, &info, NULL, &settings, NULL);
 	} else if (IS("pass") || IS("pp")) {
-		fillform(IS("pp"), !strcmp(arg, "totp"));
+		fillform(ui, IS("pp"), !strcmp(arg, "totp"));
 	} else if (IS("darkmode")) {
-		darkmode();
+		darkmode(ui);
 	} else if (IS("js") || IS("images")) {
-		toggle(IS("js"));
+		toggle(ui, IS("js"));
 	} else if (IS("status-toggle") || IS("tabs-toggle") || IS("bars-toggle")) {
 		if (!IS("tabs-toggle"))
-			showstatus = !showstatus;
+			ui->showstatus = !ui->showstatus;
 		if (!IS("status-toggle"))
-			showtabs = !showtabs;
+			ui->showtabs = !ui->showtabs;
 		hidepanel();
-		gtk_widget_set_visible(tabs, showtabs);
-		refresh();
+		gtk_widget_set_visible(ui->tabs, ui->showtabs);
+		refresh(ui);
 	} else if (IS("restart")) {
 		if (*arg) {
-			message("Expected :restart without arguments");
+			message(ui, "Expected :restart without arguments");
 		} else if (!executable || access(executable, X_OK) < 0 ||
 		    !g_file_test(executable, G_FILE_TEST_IS_REGULAR)) {
-			message("Cannot find the Surf executable");
+			message(ui, "Cannot find the Surf executable");
 		} else {
 			restarting = 1;
-			closeall();
+			closeall(ui);
 		}
 	} else if (IS("q") || IS("quit") || IS("wq")) {
-		closeall();
+		closeone(ui);
 	} else if (IS("w") || IS("session-save") || IS("session-load")) {
-		session(!IS("session-load"));
+		session(ui, !IS("session-load"));
 	} else if (IS("hint") || g_str_has_prefix(cmd, "hint-")) {
-		hint(cmd, 0);
-	} else if (!action(text, cur->url, cur->title)) {
-		message("Unknown command");
+		hint(ui, cmd, 0);
+	} else if (!action(ui, text, ui->cur->url, ui->cur->title)) {
+		message(ui, "Unknown command");
 	}
 #undef IS
 	g_free(cmd);
 }
 
 static void
-counted(const char *cmd, int n)
+counted(Surf *ui, const char *cmd, int n)
 {
 	char *s;
 	int pos, total;
 
 	if (!n) {
-		command(cmd);
+		command(ui, cmd);
 		return;
 	}
 	if (!strcmp(cmd, "top") || !strcmp(cmd, "bottom")) {
 		s = g_strdup_printf("scrollTo(0,(document.scrollingElement."
 		    "scrollHeight-innerHeight)*%d/100)", MIN(n, 100));
-		script(s);
+		script(ui, s);
 		g_free(s);
 	} else if (!strcmp(cmd, "tab-next") || !strcmp(cmd, "tab-prev")) {
-		pos = g_list_index(pages, cur);
-		total = g_list_length(pages);
+		pos = g_list_index(ui->pages, ui->cur);
+		total = g_list_length(ui->pages);
 		n = (n % total) * (!strcmp(cmd, "tab-next") ? 1 : -1);
-		selecttab(g_list_nth_data(pages, (pos + total + n) % total));
+		pos = (pos + total + n) % total;
+		selecttab(ui, g_list_nth_data(ui->pages, pos));
 	} else if (!strcmp(cmd, ":tab-focus ") || !strcmp(cmd, ":tab-select ")) {
 		s = g_strdup_printf("tab-focus %d", n);
-		command(s);
+		command(ui, s);
 		g_free(s);
 	} else if (!strcmp(cmd, "zoom")) {
 		s = g_strdup_printf("zoom %d", n);
-		command(s);
+		command(ui, s);
 		g_free(s);
 	} else if (!strcmp(cmd, "down") || !strcmp(cmd, "up")) {
 		s = g_strdup_printf("scrollBy(0,innerHeight*%d/10)",
 		    !strcmp(cmd, "down") ? n : -n);
-		script(s);
+		script(ui, s);
 		g_free(s);
 	} else {
-		command(cmd);
+		command(ui, cmd);
 	}
 }
 
 static int
-keyevent(cef_keyboard_handler_t *self, cef_browser_t *browser,
-    const cef_key_event_t *ev, cef_event_handle_t event, int *shortcut)
+handlekey(Surf *ui, const cef_key_event_t *ev)
 {
 	const char *cmd;
 	KeySym key;
 	size_t len;
 	int ctrl, shift, n;
 
-	if (browser && panelbrowser && browser->get_identifier(browser) ==
-	    panelbrowser->get_identifier(panelbrowser)) {
-		DROP(browser);
-		if (ev->type == KEYEVENT_RAWKEYDOWN && ev->windows_key_code == 27) {
-			panelfocus = 1;
-			hidepanel();
-			return 1;
-		}
+	if (!ui || ui->closing)
 		return 0;
-	}
-	if (browser)
-		DROP(browser);
-	if (gtk_widget_get_visible(entry))
+	active = ui;
+	if (gtk_widget_get_visible(ui->entry))
 		return 1;
-	if (!cur || kiosk || ev->type != KEYEVENT_RAWKEYDOWN)
+	if (!ui->cur || kiosk || ev->type != KEYEVENT_RAWKEYDOWN)
 		return 0;
 	ctrl = !!(ev->modifiers & EVENTFLAG_CONTROL_DOWN);
 	shift = !!(ev->modifiers & EVENTFLAG_SHIFT_DOWN);
 	key = XkbKeycodeToKeysym(display, ev->native_key_code, 0, shift);
-	if (passthrough) {
+	if (ui->passthrough) {
 		if (!shift || key != XK_Escape)
 			return 0;
-		passthrough = 0;
-		refresh();
+		ui->passthrough = 0;
+		refresh(ui);
 		return 1;
 	}
 	if (ctrl && key == XK_bracketleft)
 		key = XK_Escape;
 	if (ev->modifiers & EVENTFLAG_ALT_DOWN) {
 		if (ctrl && key == XK_p) {
-			command("print");
+			command(ui, "print");
 		} else if (key >= XK_1 && key <= XK_9) {
-			chord[0] = key;
-			chord[1] = '\0';
-			tabpos(key == XK_9 ? "-1" : chord, 0);
+			ui->chord[0] = key;
+			ui->chord[1] = '\0';
+			tabpos(ui, key == XK_9 ? "-1" : ui->chord, 0);
 		} else if (key == XK_m) {
-			command("tab-mute");
+			command(ui, "tab-mute");
 		} else {
 			return 0;
 		}
-		chord[0] = count = 0;
+		ui->chord[0] = ui->count = 0;
 		return 1;
 	}
 	if (key == XK_F5 || (ctrl && (key == XK_Page_Up ||
 	    key == XK_Page_Down || key == XK_Tab))) {
-		chord[0] = count = 0;
+		ui->chord[0] = ui->count = 0;
 		if (key == XK_F5)
-			command(ctrl ? "reload!" : "reload");
+			command(ui, ctrl ? "reload!" : "reload");
 		else if (key == XK_Tab)
-			command("tab-focus last");
+			command(ui, "tab-focus last");
 		else
-			command(key == XK_Page_Up ? "tab-prev" : "tab-next");
+			command(ui, key == XK_Page_Up ? "tab-prev" : "tab-next");
 		return 1;
 	}
 	if (ctrl && (key == XK_c) && !ev->focus_on_editable_field) {
-		command("stop");
+		command(ui, "stop");
 		return 1;
 	}
 	if (key == XK_Escape) {
 		hidepanel();
-		chord[0] = count = insert = 0;
-		if (hinting)
-			hint(NULL, 27);
+		ui->chord[0] = ui->count = ui->insert = 0;
+		if (ui->hinting)
+			hint(ui, NULL, 27);
 		else {
-			script("document.activeElement?.blur()");
-			find(NULL, 0, 0);
-			cur->browser->stop_load(cur->browser);
+			script(ui, "document.activeElement?.blur()");
+			find(ui, NULL, 0, 0);
+			ui->cur->browser->stop_load(ui->cur->browser);
 		}
-		refresh();
+		refresh(ui);
 		return 1;
 	}
 	if (ctrl && key == XK_Return) {
-		prompt(":open ");
+		prompt(ui, ":open ");
 		return 1;
 	}
 	if (key == XK_F11) {
-		if (gdk_window_get_state(gtk_widget_get_window(win)) &
+		if (gdk_window_get_state(gtk_widget_get_window(ui->win)) &
 		    GDK_WINDOW_STATE_FULLSCREEN)
-			gtk_window_unfullscreen(GTK_WINDOW(win));
+			gtk_window_unfullscreen(GTK_WINDOW(ui->win));
 		else
-			gtk_window_fullscreen(GTK_WINDOW(win));
+			gtk_window_fullscreen(GTK_WINDOW(ui->win));
 		return 1;
 	}
 	if (key < 32 || key > 126 ||
 	    (ev->modifiers & (EVENTFLAG_ALT_DOWN | EVENTFLAG_COMMAND_DOWN)))
 		return 0;
-	if (hinting) {
-		hint(NULL, key);
+	if (ui->hinting) {
+		hint(ui, NULL, key);
 		return 1;
 	}
-	if ((insert || ev->focus_on_editable_field) && !ctrl)
+	if ((ui->insert || ev->focus_on_editable_field) && !ctrl)
 		return 0;
 	if (ctrl && ev->focus_on_editable_field && strchr("acvxzy", key))
 		return 0;
-	if (!ctrl && !chord[0] && key >= XK_0 && key <= XK_9 &&
-	    (count || key != XK_0)) {
-		count = MIN(count * 10 + (int)(key - XK_0), 9999);
+	if (!ctrl && !ui->chord[0] && key >= XK_0 && key <= XK_9 &&
+	    (ui->count || key != XK_0)) {
+		ui->count = MIN(ui->count * 10 + (int)(key - XK_0), 9999);
 		return 1;
 	}
-	len = ctrl ? 0 : strlen(chord);
-	if (len >= sizeof(chord) - 1)
+	len = ctrl ? 0 : strlen(ui->chord);
+	if (len >= sizeof(ui->chord) - 1)
 		len = 0;
-	chord[len++] = key;
-	chord[len] = '\0';
-	cmd = binding(chord, ctrl);
-	n = count;
+	ui->chord[len++] = key;
+	ui->chord[len] = '\0';
+	cmd = binding(ui->chord, ctrl);
+	n = ui->count;
 	if (!cmd || *cmd)
-		chord[0] = count = 0;
+		ui->chord[0] = ui->count = 0;
 	if (cmd && *cmd)
-		counted(cmd, n);
+		counted(ui, cmd, n);
 	return cmd != NULL;
+}
+
+static int
+keyevent(cef_keyboard_handler_t *self, cef_browser_t *browser,
+    const cef_key_event_t *ev, cef_event_handle_t event, int *shortcut)
+{
+	Tab *t;
+
+	if (panelbrowser && browser->get_identifier(browser) ==
+	    panelbrowser->get_identifier(panelbrowser)) {
+		DROP(browser);
+		if (ev->type == KEYEVENT_RAWKEYDOWN &&
+		    ev->windows_key_code == 27) {
+			panelfocus = 1;
+			hidepanel();
+			return 1;
+		}
+		return 0;
+	}
+	t = lookup(browser);
+	DROP(browser);
+	return t && t == t->owner->cur ? handlekey(t->owner, ev) : 0;
 }
 
 enum {
@@ -3318,6 +3637,7 @@ static void
 hintresult(cef_dev_tools_message_observer_t *self, cef_browser_t *browser,
     int id, int ok, const void *data, size_t size)
 {
+	Surf *ui;
 	cef_dictionary_value_t *root, *result;
 	cef_string_userfree_t value;
 	cef_string_t key;
@@ -3328,7 +3648,10 @@ hintresult(cef_dev_tools_message_observer_t *self, cef_browser_t *browser,
 
 	t = lookup(browser);
 	DROP(browser);
-	if (!t || t != cur || !t->pending || id != t->pending)
+	if (!t || !t->pending || id != t->pending)
+		return;
+	ui = t->owner;
+	if (ui->closing || t != ui->cur)
 		return;
 	t->pending = 0;
 	if (!ok || !data || !(json = cef_parse_json_buffer(data, size,
@@ -3358,42 +3681,42 @@ hintresult(cef_dev_tools_message_observer_t *self, cef_browser_t *browser,
 		cef_string_userfree_free(value);
 	if (!g_str_has_prefix(url, "https://") &&
 	    !g_str_has_prefix(url, "http://")) {
-		message("No web link selected");
+		message(ui, "No web link selected");
 	} else if (t->mode == IMAGE) {
 		escaped = g_uri_escape_string(url, NULL, FALSE);
 		target = g_strconcat("https://yandex.com/images/search?"
 		    "rpt=imageview&url=", escaped, NULL);
-		load(target, 1);
+		load(ui, target, 1);
 		g_free(target);
 		g_free(escaped);
 	} else if (t->mode == YANK || t->mode == PRIMARY) {
-		copytext(url, t->mode == PRIMARY);
+		copytext(ui, url, t->mode == PRIMARY);
 	} else if (t->mode == TAB || t->mode == BG || t->mode == IMGTAB) {
-		load(url, t->mode == BG ? 2 : 1);
+		load(ui, url, t->mode == BG ? 2 : 1);
 	} else if (t->mode == IMG) {
-		load(url, 0);
+		load(ui, url, 0);
 	} else if (t->mode == FILL || t->mode == FILLTAB) {
 		target = g_strconcat(t->mode == FILL ? ":open " :
 		    ":open -t ", url, NULL);
-		prompt(target);
+		prompt(ui, target);
 		g_free(target);
 	} else if (t->mode == SAVE) {
-		saveurl(url);
+		saveurl(ui, url);
 	} else if (t->mode == ZOTERO) {
-		action("zotero-link", url, "");
+		action(ui, "zotero-link", url, "");
 	} else if (t->mode == DOWNLOAD) {
 		proc = g_subprocess_new(G_SUBPROCESS_FLAGS_NONE, NULL,
 		    "st", "-e", "yt-dlp", "--", url, NULL);
 		if (proc)
 			g_object_unref(proc);
 		else
-			message("Cannot start st and yt-dlp");
+			message(ui, "Cannot start st and yt-dlp");
 	}
 	g_free(url);
 }
 
 static void
-hint(const char *mode, int key)
+hint(Surf *ui, const char *mode, int key)
 {
 	cef_dictionary_value_t *args;
 	cef_string_t method, name, code;
@@ -3414,15 +3737,16 @@ hint(const char *mode, int key)
 			if (!strcmp(mode, hintmodes[i]))
 				break;
 		if (i == G_N_ELEMENTS(hintmodes)) {
-			message("Unknown hint mode");
+			message(ui, "Unknown hint mode");
 			return;
 		}
-		hinting = i;
-		if (hinting == CLICK)
+		ui->hinting = i;
+		if (ui->hinting == CLICK)
 			selector = "a[href],button,input,textarea,select,[role=button]";
-		else if (hinting == INPUT)
+		else if (ui->hinting == INPUT)
 			selector = "input:not([type=hidden]),textarea,[contenteditable]";
-		else if (hinting == IMG || hinting == IMGTAB || hinting == IMAGE)
+		else if (ui->hinting == IMG || ui->hinting == IMGTAB ||
+		    ui->hinting == IMAGE)
 			selector = "img";
 		else
 			selector = "a[href]";
@@ -3439,37 +3763,38 @@ hint(const char *mode, int key)
 		    "document.documentElement.append(e);surfHints.push([a,e]);"
 		    "if(n===26)break}})()", selector, private ? "#2a2618" : dark ? "#493c20" : "#ffedb9",
 		    dark ? "#f1f1f1" : "#191918", dark ? "#edc470" : "#825b06");
-		script(js);
+		script(ui, js);
 		g_free(js);
 		return;
 	}
 	js = g_strdup_printf("(()=>{let h=window.surfHints||[];"
 	    "h.forEach(p=>p[1].remove());let a=h[%d]?.[0];"
 	    "delete window.surfHints;if(!a)return '';"
-	    "%s})()", key - 'a', hinting == CLICK ?
-	    "a.focus();a.click()" : hinting == INPUT ? "a.focus()" :
+	    "%s})()", key - 'a', ui->hinting == CLICK ?
+	    "a.focus();a.click()" : ui->hinting == INPUT ? "a.focus()" :
 	    "return a.currentSrc||a.href||''");
-	if (hinting == CLICK || hinting == INPUT || key == 27) {
-		script(js);
+	if (ui->hinting == CLICK || ui->hinting == INPUT || key == 27) {
+		script(ui, js);
 	} else {
-		host = cur->host;
-		if (!cur->registration)
-			cur->registration = host->add_dev_tools_message_observer(
-			    host, &observer);
+		host = ui->cur->host;
+		if (!ui->cur->registration)
+			ui->cur->registration =
+			    host->add_dev_tools_message_observer(host,
+			    &observer);
 		method = utf16("Runtime.evaluate");
 		name = utf16("expression");
 		code = utf16(js);
 		args = cef_dictionary_value_create();
 		args->set_string(args, &name, &code);
-		cur->mode = hinting;
-		cur->pending = host->execute_dev_tools_method(host, 0,
+		ui->cur->mode = ui->hinting;
+		ui->cur->pending = host->execute_dev_tools_method(host, 0,
 		    &method, args);
 		cef_string_clear(&code);
 		cef_string_clear(&name);
 		cef_string_clear(&method);
 	}
 	g_free(js);
-	hinting = 0;
+	ui->hinting = 0;
 }
 
 static int
@@ -3496,11 +3821,36 @@ download(cef_download_handler_t *self, cef_browser_t *browser,
 	return 1;
 }
 
+typedef struct {
+	Surf *owner;
+	char *url;
+} Open;
+
 static gboolean
 opentab(void *data)
 {
-	newtab(data, 0);
+	Open *o = data;
+
+	newtab(o->owner, o->url, 0);
+	g_rc_box_release(o->owner);
+	g_free(o->url);
+	g_free(o);
 	return G_SOURCE_REMOVE;
+}
+
+static void
+queueopen(Surf *ui, char *url)
+{
+	Open *o;
+
+	if (!ui || ui->closing) {
+		g_free(url);
+		return;
+	}
+	o = g_new(Open, 1);
+	o->owner = g_rc_box_acquire(ui);
+	o->url = url;
+	g_idle_add(opentab, o);
 }
 
 static int
@@ -3511,35 +3861,39 @@ popup(cef_life_span_handler_t *self, cef_browser_t *b, cef_frame_t *f,
     cef_client_t **cl, cef_browser_settings_t *settings,
     cef_dictionary_value_t **extra, int *nojsaccess)
 {
+	Tab *t;
+
+	t = lookup(b);
 	DROP(b);
 	DROP(f);
 	if (gesture && url && url->length)
-		g_idle_add_full(G_PRIORITY_DEFAULT_IDLE, opentab, utf8(url), g_free);
+		queueopen(t ? t->owner : panelowner, utf8(url));
 	return 1;
 }
 
 static GdkFilterReturn
 property(GdkXEvent *ev, GdkEvent *event, void *data)
 {
+	Surf *ui = data;
 	XEvent *x = ev;
 	Atom atom, type;
 	unsigned long n, left;
 	unsigned char *s = NULL;
 	int fmt;
 
-	if (!cur || x->type != PropertyNotify ||
+	if (!ui->cur || x->type != PropertyNotify ||
 	    x->xproperty.state != PropertyNewValue)
 		return GDK_FILTER_CONTINUE;
 	atom = x->xproperty.atom;
 	if (atom != go && atom != searchprop)
 		return GDK_FILTER_CONTINUE;
-	if (XGetWindowProperty(display, xid, atom, 0, 16384, True,
+	if (XGetWindowProperty(display, ui->xid, atom, 0, 16384, True,
 	    AnyPropertyType, &type, &fmt, &n, &left, &s) == Success &&
 	    s && !left && fmt == 8 && g_utf8_validate((char *)s, n, NULL)) {
 		if (atom == go)
-			load((char *)s, 0);
+			load(ui, (char *)s, 0);
 		else
-			find((char *)s, 1, 0);
+			find(ui, (char *)s, 1, 0);
 	}
 	if (s)
 		XFree(s);
@@ -3551,10 +3905,13 @@ property(GdkXEvent *ev, GdkEvent *event, void *data)
 static gboolean
 stripkey(GtkWidget *w, GdkEventKey *event, void *data)
 {
+	Surf *ui = data;
 	cef_key_event_t ev = { 0 };
 
-	if (!cur || panelhost || gtk_widget_get_visible(entry))
+	if (!ui->cur || panelowner == ui)
 		return FALSE;
+	if (gtk_widget_get_visible(ui->entry))
+		return forwardkey(w, event, ui);
 	ev.type = KEYEVENT_RAWKEYDOWN;
 	ev.native_key_code = event->hardware_keycode;
 	if (event->state & GDK_CONTROL_MASK)
@@ -3563,13 +3920,13 @@ stripkey(GtkWidget *w, GdkEventKey *event, void *data)
 		ev.modifiers |= EVENTFLAG_SHIFT_DOWN;
 	if (event->state & GDK_MOD1_MASK)
 		ev.modifiers |= EVENTFLAG_ALT_DOWN;
-	return keyevent(NULL, NULL, &ev, NULL, NULL);
+	return handlekey(ui, &ev);
 }
 
 static gboolean
 deleted(GtkWidget *w, GdkEvent *event, void *data)
 {
-	closeall();
+	closeone(data);
 	return TRUE;
 }
 
@@ -3586,64 +3943,90 @@ label(GtkWidget *box)
 	return w;
 }
 
-static void
+static gboolean
+activated(GtkWidget *w, GdkEventFocus *ev, void *data)
+{
+	Surf *ui = data;
+
+	if (!ui->closing) {
+		active = ui;
+		if (gtk_widget_get_visible(ui->entry))
+			entryfocus(ui);
+	}
+	return FALSE;
+}
+
+static Surf *
 window(Window embed)
 {
+	Surf *ui;
 	GdkWindow *w;
 	GtkWidget *box;
 	size_t i;
 
-	win = embed ? gtk_plug_new(embed) : gtk_window_new(GTK_WINDOW_TOPLEVEL);
-	gtk_window_set_default_size(GTK_WINDOW(win), 800, 600);
+	ui = g_rc_box_new0(Surf);
+	windows = g_list_append(windows, ui);
+	active = ui;
+	ui->showtabs = !kiosk;
+	ui->styles = defstyles;
+	ui->forced = ui->showstatus = !!private;
+	ui->win = embed ? gtk_plug_new(embed) :
+	    gtk_window_new(GTK_WINDOW_TOPLEVEL);
+	gtk_window_set_default_size(GTK_WINDOW(ui->win), 800, 600);
 	display = GDK_DISPLAY_XDISPLAY(gdk_display_get_default());
-	gtk_widget_set_visual(win, gdk_x11_screen_lookup_visual(
-	    gtk_widget_get_screen(win), XVisualIDFromVisual(
+	gtk_widget_set_visual(ui->win, gdk_x11_screen_lookup_visual(
+	    gtk_widget_get_screen(ui->win), XVisualIDFromVisual(
 	    DefaultVisual(display, DefaultScreen(display)))));
-	g_signal_connect(win, "delete-event", G_CALLBACK(deleted), NULL);
-	g_signal_connect(win, "key-press-event", G_CALLBACK(stripkey), NULL);
-	gtk_widget_add_events(win, GDK_BUTTON_PRESS_MASK);
-	g_signal_connect(win, "button-press-event", G_CALLBACK(blankclick), NULL);
+	g_signal_connect(ui->win, "focus-in-event", G_CALLBACK(activated), ui);
+	g_signal_connect(ui->win, "delete-event", G_CALLBACK(deleted), ui);
+	g_signal_connect(ui->win, "key-press-event", G_CALLBACK(stripkey), ui);
+	gtk_widget_add_events(ui->win, GDK_BUTTON_PRESS_MASK);
+	g_signal_connect(ui->win, "button-press-event",
+	    G_CALLBACK(blankclick), ui);
 	box = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
-	gtk_container_add(GTK_CONTAINER(win), box);
-	topbar(box);
-	stack = gtk_stack_new();
-	gtk_box_pack_start(GTK_BOX(box), stack, TRUE, TRUE, 0);
-	status = label(box);
-	menu = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
-	gtk_box_pack_start(GTK_BOX(box), menu, FALSE, FALSE, 0);
-	heading = label(menu);
-	choices = g_array_new(FALSE, FALSE, sizeof(Choice));
-	g_array_set_clear_func(choices, freechoice);
-	for (i = 0; i < G_N_ELEMENTS(rows); i++) {
-		rows[i] = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
-		gtk_box_pack_start(GTK_BOX(menu), rows[i], FALSE, FALSE, 0);
-		names[i] = label(rows[i]);
-		gtk_label_set_width_chars(GTK_LABEL(names[i]), 40);
-		gtk_label_set_max_width_chars(GTK_LABEL(names[i]), 40);
-		urls[i] = label(rows[i]);
-		gtk_box_set_child_packing(GTK_BOX(rows[i]), urls[i], TRUE,
-		    TRUE, 0, GTK_PACK_START);
+	gtk_container_add(GTK_CONTAINER(ui->win), box);
+	topbar(ui, box);
+	ui->stack = gtk_stack_new();
+	gtk_box_pack_start(GTK_BOX(box), ui->stack, TRUE, TRUE, 0);
+	ui->status = label(box);
+	ui->menu = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+	gtk_box_pack_start(GTK_BOX(box), ui->menu, FALSE, FALSE, 0);
+	ui->heading = label(ui->menu);
+	ui->choices = g_array_new(FALSE, FALSE, sizeof(Choice));
+	g_array_set_clear_func(ui->choices, freechoice);
+	for (i = 0; i < G_N_ELEMENTS(ui->rows); i++) {
+		ui->rows[i] = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+		gtk_box_pack_start(GTK_BOX(ui->menu), ui->rows[i],
+		    FALSE, FALSE, 0);
+		ui->names[i] = label(ui->rows[i]);
+		gtk_label_set_width_chars(GTK_LABEL(ui->names[i]), 40);
+		gtk_label_set_max_width_chars(GTK_LABEL(ui->names[i]), 40);
+		ui->urls[i] = label(ui->rows[i]);
+		gtk_box_set_child_packing(GTK_BOX(ui->rows[i]), ui->urls[i],
+		    TRUE, TRUE, 0, GTK_PACK_START);
 	}
-	bar = gtk_event_box_new();
-	gtk_widget_add_events(bar, GDK_KEY_PRESS_MASK | GDK_KEY_RELEASE_MASK);
-	g_signal_connect(bar, "key-press-event", G_CALLBACK(forwardkey), NULL);
-	gtk_box_pack_start(GTK_BOX(box), bar, FALSE, FALSE, 0);
-	entry = gtk_entry_new();
-	gtk_container_add(GTK_CONTAINER(bar), entry);
-	g_signal_connect(entry, "key-press-event", G_CALLBACK(editkey), NULL);
-	g_signal_connect(entry, "changed", G_CALLBACK(changed), NULL);
-	watchtheme();
-	gtk_widget_show(stack);
+	ui->bar = gtk_event_box_new();
+	gtk_widget_add_events(ui->bar, GDK_KEY_PRESS_MASK |
+	    GDK_KEY_RELEASE_MASK);
+	g_signal_connect(ui->bar, "key-press-event", G_CALLBACK(forwardkey), ui);
+	gtk_box_pack_start(GTK_BOX(box), ui->bar, FALSE, FALSE, 0);
+	ui->entry = gtk_entry_new();
+	gtk_container_add(GTK_CONTAINER(ui->bar), ui->entry);
+	g_signal_connect(ui->entry, "key-press-event", G_CALLBACK(editkey), ui);
+	g_signal_connect(ui->entry, "changed", G_CALLBACK(changed), ui);
+	watchtheme(ui);
+	gtk_widget_show(ui->stack);
 	gtk_widget_show(box);
-	gtk_widget_show(win);
-	w = gtk_widget_get_window(win);
-	xid = GDK_WINDOW_XID(w);
+	gtk_widget_show(ui->win);
+	w = gtk_widget_get_window(ui->win);
+	ui->xid = GDK_WINDOW_XID(w);
 	display = GDK_WINDOW_XDISPLAY(w);
 	uri = XInternAtom(display, "_SURF_URI", False);
 	go = XInternAtom(display, "_SURF_GO", False);
 	searchprop = XInternAtom(display, "_SURF_FIND", False);
 	gdk_window_set_events(w, gdk_window_get_events(w) | GDK_PROPERTY_CHANGE_MASK);
-	gdk_window_add_filter(w, property, NULL);
+	gdk_window_add_filter(w, property, ui);
+	return ui;
 }
 
 /* The block list is immutable while Chromium's IO thread is running. */
@@ -3802,6 +4185,7 @@ static void
 loaded(cef_load_handler_t *self, cef_browser_t *browser, cef_frame_t *frame,
     int statuscode)
 {
+	Surf *ui;
 	static const char *sites[] = {
 		"archlinux.org", "arcolinux.info", "arcolinuxforum.com",
 		"suckless.org", "wikipedia.org"
@@ -3816,6 +4200,7 @@ loaded(cef_load_handler_t *self, cef_browser_t *browser, cef_frame_t *frame,
 	DROP(browser);
 	if (!t || !frame->is_main(frame))
 		goto done;
+	ui = t->owner;
 	if (!strcmp(t->url, "about:blank"))
 		blank(frame);
 	parsed = g_uri_parse(t->url, G_URI_FLAGS_ENCODED, NULL);
@@ -3825,18 +4210,19 @@ loaded(cef_load_handler_t *self, cef_browser_t *browser, cef_frame_t *frame,
 	if (host && (!strcmp(g_uri_get_scheme(parsed), "https") ||
 	    !strcmp(g_uri_get_scheme(parsed), "http"))) {
 		if (private) {
-			if (styles && sheet)
-				runjs(frame, sheet);
+			if (ui->styles && ui->sheet)
+				runjs(frame, ui->sheet);
 			goto done;
 		}
 		if (statuscode >= 200 && statuscode < 400)
 			history(t);
 		inject(frame, scriptfile, 0);
-		if (styles && sheet)
-			runjs(frame, sheet);
-		if (stylefile && styles)
+		if (ui->styles && ui->sheet)
+			runjs(frame, ui->sheet);
+		if (stylefile && ui->styles)
 			inject(frame, stylefile, 1);
-		for (i = 0; styles && !stylefile && i < G_N_ELEMENTS(sites); i++) {
+		for (i = 0; ui->styles && !stylefile &&
+		    i < G_N_ELEMENTS(sites); i++) {
 			if (!g_str_has_suffix(host, sites[i]))
 				continue;
 			if (strcmp(host, sites[i]) && (strlen(host) <= strlen(sites[i])
@@ -4017,11 +4403,10 @@ isolated(cef_settings_t *settings)
 	if (!g_file_set_contents(path, prefs, -1, NULL))
 		errx(1, "cannot initialize private preferences");
 	g_free(path);
-	forced = showstatus = 1;
 }
 
 static void
-openwindow(const char *mode, const char *text)
+openwindow(Surf *ui, const char *mode, const char *text)
 {
 	GSubprocess *p;
 	char *url;
@@ -4029,7 +4414,7 @@ openwindow(const char *mode, const char *text)
 	url = resolve(text);
 	if (!g_str_has_prefix(url, "https://") &&
 	    !g_str_has_prefix(url, "http://") && strcmp(url, "about:blank")) {
-		message("Expected a web address or search");
+		message(ui, "Expected a web address or search");
 		g_free(url);
 		return;
 	}
@@ -4038,7 +4423,7 @@ openwindow(const char *mode, const char *text)
 	if (p)
 		g_object_unref(p);
 	else
-		message("Cannot start private Surf");
+		message(ui, "Cannot start private Surf");
 	g_free(url);
 }
 
@@ -4046,6 +4431,7 @@ static int
 relaunch(cef_browser_process_handler_t *self, cef_command_line_t *cmd,
     const cef_string_t *cwd)
 {
+	Surf *ui = active;
 	cef_string_list_t args;
 	cef_string_t arg = { 0 };
 	char *url;
@@ -4058,8 +4444,10 @@ relaunch(cef_browser_process_handler_t *self, cef_command_line_t *cmd,
 	if (n)
 		cef_string_list_value(args, n - 1, &arg);
 	url = utf8(&arg);
-	load(url, 1);
-	gtk_window_present(GTK_WINDOW(win));
+	if (ui && !ui->closing) {
+		load(ui, url, 1);
+		gtk_window_present(GTK_WINDOW(ui->win));
+	}
 	g_free(url);
 	cef_string_clear(&arg);
 	cef_string_list_free(args);
@@ -4099,11 +4487,12 @@ getprocess(cef_app_t *self)
 int
 main(int argc, char **argv)
 {
+	Surf *ui;
 	cef_main_args_t args = { argc, argv };
 	cef_settings_t settings = { 0 };
 	Window embed = 0;
-	const char *hash, *state;
-	char *dir, *end, flags[5];
+	const char *hash;
+	char *dir, *end;
 	double zoom;
 	int c, code, printid = 0, full = 0, firsturi;
 
@@ -4141,7 +4530,7 @@ main(int argc, char **argv)
 		case 'C': stylefile = optarg; break;
 		case 'd': case 'D': diskcache = c == 'D'; break;
 		case 'k': case 'K': kiosk = c == 'K'; break;
-		case 'm': case 'M': styles = c == 'M'; break;
+		case 'm': case 'M': defstyles = c == 'M'; break;
 		case 'n': case 'N': inspector = c == 'N'; break;
 		case 'r': scriptfile = optarg; break;
 		case 'u':
@@ -4167,15 +4556,6 @@ main(int argc, char **argv)
 		}
 	}
 	firsturi = optind;
-	showtabs = !kiosk;
-	state = getenv("SURF_RESTART");
-	if (!private && state && strlen(state) == 4) {
-		showtabs = state[0] == '1';
-		showstatus = state[1] == '1';
-		forced = state[2] == '1';
-		full = state[3] == '1';
-	}
-	unsetenv("SURF_RESTART");
 	dir = g_build_filename(g_get_user_config_dir(), "surf", NULL);
 	if (!private && g_mkdir_with_parents(dir, 0700) < 0)
 		err(1, "%s", dir);
@@ -4231,16 +4611,19 @@ main(int argc, char **argv)
 	}
 	g_set_prgname("surf");
 	gtk_init(NULL, NULL);
-	window(embed);
+	ui = window(embed);
 	commandfile(0);
 	if (printid) {
-		printf("%lu\n", xid);
+		printf("%lu\n", ui->xid);
 		fflush(stdout);
 	}
 	if (private)
-		gtk_widget_show(status);
+		gtk_widget_show(ui->status);
 	if (full)
-		gtk_window_fullscreen(GTK_WINDOW(win));
+		gtk_window_fullscreen(GTK_WINDOW(ui->win));
+	if (!private)
+		windowflags(ui, getenv("SURF_RESTART"));
+	unsetenv("SURF_RESTART");
 	client.get_life_span_handler = getlife;
 	client.get_load_handler = getloads;
 	loads.on_load_end = loaded;
@@ -4266,21 +4649,15 @@ main(int argc, char **argv)
 	downloads.on_before_download = download;
 	observer.on_dev_tools_method_result = hintresult;
 	if (firsturi == argc)
-		session(0);
-	if (!cur)
-		load(argv[firsturi], 1);
+		session(ui, 0);
+	if (!ui->cur)
+		load(ui, argv[firsturi], 1);
 	cef_run_message_loop();
 	stopbuttons();
 	chromerestore(1);
 	restorejs();
 	cef_shutdown();
 	if (restarting) {
-		full = gdk_window_get_state(gtk_widget_get_window(win)) &
-		    GDK_WINDOW_STATE_FULLSCREEN;
-		g_snprintf(flags, sizeof(flags), "%d%d%d%d", !!showtabs,
-		    !!showstatus, !!forced, !!full);
-		if (setenv("SURF_RESTART", flags, 1) < 0)
-			warn("cannot preserve window settings");
 		/* Chromium leaves resource files and event pipes open. */
 		if (g_fdwalk_set_cloexec(3) < 0)
 			err(1, "cannot prepare Surf restart");

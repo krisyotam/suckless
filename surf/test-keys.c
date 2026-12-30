@@ -38,6 +38,9 @@ main(void)
 {
 	check(keys, sizeof(keys) / sizeof(keys[0]), 0);
 	check(ctrlkeys, sizeof(ctrlkeys) / sizeof(ctrlkeys[0]), 1);
+	assert(!strcmp(binding("n", 1), "window"));
+	assert(!strcmp(binding("N", 1), "incog"));
+	assert(!strcmp(binding("n", 0), "search-next"));
 	assert(!binding("unbound", 0));
 	return 0;
 }

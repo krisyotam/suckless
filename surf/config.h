@@ -72,7 +72,7 @@ static const Key ctrlkeys[] = {
 	{ "J", "zoom-out" }, { "K", "zoom-in" }, { "Q", "zoom-reset" },
 	{ "-", "zoom-out" }, { "+", "zoom-in" }, { "=", "zoom-in" },
 	{ "p", "tab-pin" }, { "y", "yank" },
-	{ "n", "next" }, { "N", "incog" }, { "P", "print" },
+	{ "n", "window" }, { "N", "incog" }, { "P", "print" },
 	{ "O", "inspector" }, { "S", "js" }, { "I", "images" },
 	{ "M", "style-toggle" },
 	{ "t", "open -t" }, { "w", "tab-close" },

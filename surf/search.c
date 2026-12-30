@@ -28,7 +28,7 @@ static int readmarks(GHashTable *marks, const char *path, int quick);
 static GHashTable *loadmarks(int quick);
 static int save(const char *key, const char *_Nullable url, int quick);
 static void list(int quick, const char *_Nullable filter,
-    void (*emit)(const char *, const char *));
+    void (*emit)(void *, const char *, const char *), void *data);
 
 #include "engines.h"
 
@@ -320,7 +320,7 @@ bookmark(const char *url)
 
 __unsafe static void
 list(int quick, const char *_Nullable filter,
-    void (*emit)(const char *, const char *))
+    void (*emit)(void *, const char *, const char *), void *data)
 {
 	GHashTable *marks;
 	GList *keys, *p;
@@ -336,9 +336,9 @@ list(int quick, const char *_Nullable filter,
 		    && !g_str_match_string(filter, value, TRUE))
 			continue;
 		if (quick)
-			emit(key, value);
+			emit(data, key, value);
 		else
-			emit(*value ? value : key, key);
+			emit(data, *value ? value : key, key);
 	}
 	g_list_free(keys);
 	g_hash_table_unref(marks);
@@ -346,14 +346,14 @@ list(int quick, const char *_Nullable filter,
 
 void
 marklist(const char *_Nullable filter,
-    void (*emit)(const char *, const char *))
+    void (*emit)(void *, const char *, const char *), void *data)
 {
-	list(1, filter, emit);
+	list(1, filter, emit, data);
 }
 
 void
 bookmarklist(const char *_Nullable filter,
-    void (*emit)(const char *, const char *))
+    void (*emit)(void *, const char *, const char *), void *data)
 {
-	list(0, filter, emit);
+	list(0, filter, emit, data);
 }

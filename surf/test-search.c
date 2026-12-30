@@ -6,8 +6,7 @@
 #include "search.h"
 
 static void check(const char *query, const char *expected);
-static void count(const char *name, const char *url);
-static int matches;
+static void count(void *data, const char *name, const char *url);
 
 static void
 check(const char *query, const char *expected)
@@ -20,17 +19,20 @@ check(const char *query, const char *expected)
 }
 
 static void
-count(const char *name, const char *url)
+count(void *data, const char *name, const char *url)
 {
+	int *matches = data;
+
 	g_assert_nonnull(name);
 	g_assert_nonnull(url);
-	matches++;
+	(*matches)++;
 }
 
 int
 main(void)
 {
 	char *dir, *url;
+	int matches = 0;
 	const char *inherited = "\n  \t\r\ninvalid\n"
 	    "two words https://qute.test/\r\n"
 	    "letters\thttps://last.test/";
@@ -71,7 +73,7 @@ main(void)
 	url = markget("two words");
 	g_assert_cmpstr(url, ==, "https://surf.test/");
 	g_free(url);
-	marklist("two", count);
+	marklist("two", count, &matches);
 	g_assert_cmpint(matches, ==, 1);
 	g_assert_null(markget("absent"));
 	url = markget("letters");
@@ -89,10 +91,10 @@ main(void)
 	g_assert_true(bookmark("https://surf.test/"));
 	g_assert_true(bookmark("https://surf.test/"));
 	matches = 0;
-	bookmarklist(NULL, count);
+	bookmarklist(NULL, count, &matches);
 	g_assert_cmpint(matches, ==, 2);
 	matches = 0;
-	bookmarklist("Title", count);
+	bookmarklist("Title", count, &matches);
 	g_assert_cmpint(matches, ==, 1);
 
 	unlink("qutebrowser/bookmarks/urls");
