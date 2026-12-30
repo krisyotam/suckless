@@ -48,12 +48,10 @@ The build reads `config.h`. How it gets there differs per program:
 
 ## Building
 
-- Never run `make`, `make install`, or any compile unless Kris explicitly
-  says "build" (or "rebuild") in his message. Builds have frozen this
-  machine before. If a change needs a build to take effect, say so and
-  stop.
-- When building is authorized: one program at a time, from its directory
-  here, with `sudo make clean install`.
+- Only Rust builds require Kris to explicitly say "build" or "rebuild".
+  Other programs can be built and tested as needed.
+- Build one program at a time, from its directory here, with
+  `sudo make clean install` for system-wide installation.
 - Never kill or restart a running program (dwm, dwmblocks, st, ...). Tell
   Kris it needs a restart and let him do it.
 
@@ -225,8 +223,7 @@ to narrate lines. No banners, boxes, or decoration.
 
 ### Checking
 
-Code must compile without warnings under the program's own `CFLAGS`. Run
-the build only when Kris has authorized it (see Building).
+Code must compile without warnings under the program's own `CFLAGS`.
 
 ## Prose
 
