@@ -51,6 +51,10 @@ its own tabs and pins. Normal windows share cookies, logins and
 extensions. Ctrl-Shift-n opens a private window. Use :q to close
 the current window.
 
+When Surf starts, it reopens the last normal session. A URL supplied
+at launch opens in an additional tab. Surf also saves a recovery copy
+after tab changes in case the desktop shuts down before Surf can quit.
+
 After installing an update, type :restart to run the new binary.
 Surf restores each window's tabs in order, including pins and selection.
 Pages load again, so save unfinished edits and let downloads finish first.

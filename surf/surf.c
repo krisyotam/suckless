@@ -153,6 +153,7 @@ static void paintmenu(Surf *ui);
 static void endkeys(Surf *ui);
 static void changed(GtkEntry *e, void *data);
 static void find(Surf *ui, const char *text, int forward, int next);
+static void checkpoint(void);
 static void closeall(Surf *ui);
 static void restorejs(void);
 static void hint(Surf *ui, const char *mode, int key);
@@ -171,6 +172,9 @@ static int private, proxied;
 static char temporary[] = "/dev/shm/surf-XXXXXX", *harden;
 static void openwindow(Surf *ui, const char *mode, const char *text);
 static int quitting, nojs, noimages, restarting;
+static unsigned int savetimer;
+static int restoring;
+static char *sessionfile, *livefile;
 static char *executable;
 static Display *display;
 static Atom uri, go, searchprop;
@@ -1495,6 +1499,7 @@ movetab(Surf *ui, Tab *t, int pos)
 	ui->pages = g_list_insert(ui->pages, t, pos);
 	gtk_box_reorder_child(GTK_BOX(ui->pagesbox), t->button, pos);
 	gtk_widget_queue_draw(ui->pagesbox);
+	checkpoint();
 }
 
 static void
@@ -1791,6 +1796,9 @@ address(cef_display_handler_t *self, cef_browser_t *browser,
 	ui = t->owner;
 	g_free(t->url);
 	t->url = utf8(url);
+	if (strcmp(t->url, "about:blank"))
+		t->marks = 0;
+	checkpoint();
 	t->serial++;
 	g_clear_object(&t->icon);
 	if (t == ui->cur) {
@@ -1866,6 +1874,7 @@ selecttab(Surf *ui, Tab *t)
 	}
 	ui->generation++;
 	ui->cur = t;
+	checkpoint();
 	ui->chord[0] = ui->count = ui->passthrough = 0;
 	ui->insert = ui->hinting = 0;
 	gtk_stack_set_visible_child(GTK_STACK(ui->stack), t->view);
@@ -1942,6 +1951,7 @@ newtab(Surf *ui, const char *url, int background)
 	addtab(ui, t);
 	g_signal_connect(t->view, "size-allocate", G_CALLBACK(resize), t);
 	if (background && ui->cur) {
+		checkpoint();
 		if (t->window)
 			t->window->hide(t->window);
 		refresh(ui);
@@ -1983,6 +1993,7 @@ closed(cef_life_span_handler_t *self, cef_browser_t *browser)
 	p = g_list_find(ui->pages, t);
 	next = p->next ? p->next->data : p->prev ? p->prev->data : NULL;
 	ui->pages = g_list_delete_link(ui->pages, p);
+	checkpoint();
 	if (ui->previous == t)
 		ui->previous = NULL;
 	if (ui->position && ui->position->data == t)
@@ -3471,17 +3482,22 @@ savetabs(Surf *ui, GString *buf)
 {
 	GList *p;
 	Tab *t;
+	const char *url;
 
 	for (p = ui->pages; p; p = p->next) {
 		t = p->data;
 		if (t->closing || strpbrk(t->url, "\r\n"))
 			continue;
+		url = t->url;
+		if (t->marks)
+			url = t->marks == 2 ? "surf:bookmarks" :
+			    "surf:quickmarks";
 		if (t->pinned)
 			g_string_append_printf(buf, "%c\t%s\n",
-			    t == ui->cur ? 'P' : 'p', t->url);
+			    t == ui->cur ? 'P' : 'p', url);
 		else
 			g_string_append_printf(buf, "%s%s\n",
-			    t == ui->cur && p->next ? "a\t" : "", t->url);
+			    t == ui->cur && p->next ? "a\t" : "", url);
 	}
 }
 
@@ -3507,7 +3523,7 @@ restoretabs(Surf *ui, char **lines)
 {
 	Surf *front = NULL;
 	Tab *selected = NULL;
-	int i;
+	int i, flag;
 	char *line;
 
 	for (i = 0; (line = lines[i]); i++) {
@@ -3523,19 +3539,26 @@ restoretabs(Surf *ui, char **lines)
 			if (*line == 'W')
 				front = ui;
 			windowflags(ui, line + 2);
-		} else if (g_str_has_prefix(line, "p\t") ||
-		    g_str_has_prefix(line, "P\t")) {
-			load(ui, line + 2, 1);
-			ui->cur->pinned = 1;
-			movetab(ui, ui->cur, pincount(ui) - 1);
-			if (*line == 'P')
-				selected = ui->cur;
-		} else if (g_str_has_prefix(line, "a\t")) {
-			load(ui, line + 2, 1);
-			selected = ui->cur;
-		} else if (*line) {
+			continue;
+		}
+		if (!*line)
+			continue;
+		flag = line[1] == '\t' && strchr("pPa", *line) ? *line : 0;
+		if (flag)
+			line += 2;
+		if (!strcmp(line, "surf:bookmarks") ||
+		    !strcmp(line, "surf:quickmarks")) {
+			newtab(ui, "about:blank", 0);
+			ui->cur->marks = !strcmp(line, "surf:bookmarks") ? 2 : 1;
+		} else {
 			load(ui, line, 1);
 		}
+		if (flag == 'p' || flag == 'P') {
+			ui->cur->pinned = 1;
+			movetab(ui, ui->cur, pincount(ui) - 1);
+		}
+		if (flag == 'P' || flag == 'a')
+			selected = ui->cur;
 	}
 	if (selected)
 		selecttab(ui, selected);
@@ -3548,49 +3571,77 @@ restoretabs(Surf *ui, char **lines)
 	}
 }
 
+static void
+loadsession(Surf *ui, int startup)
+{
+	char *data = NULL, **lines;
+
+	if (private)
+		return;
+	if (startup && g_file_get_contents(livefile, &data, NULL, NULL) &&
+	    !*data)
+		g_clear_pointer(&data, g_free);
+	if (!data && !g_file_get_contents(sessionfile, &data, NULL, NULL))
+		return;
+	lines = g_strsplit(data, "\n", -1);
+	restoring = 1;
+	restoretabs(ui, lines);
+	restoring = 0;
+	checkpoint();
+	g_strfreev(lines);
+	g_free(data);
+}
+
 static int
-session(Surf *ui, int save)
+savesession(Surf *ui, int live)
 {
 	GString *buf;
 	GList *p;
 	Surf *w;
-	char *file, *data, **lines;
-	int full, ok = 1;
+	int full, ok;
 
 	if (private)
 		return 0;
-	file = g_build_filename(g_get_user_config_dir(), "surf", "session", NULL);
-	if (save) {
-		buf = g_string_new(NULL);
-		for (p = windows; p; p = p->next) {
-			w = p->data;
-			if (w->closing)
-				continue;
-			if (restarting) {
-				full = gdk_window_get_state(
-				    gtk_widget_get_window(w->win)) &
-				    GDK_WINDOW_STATE_FULLSCREEN;
-				g_string_append_printf(buf, "%c\t%d%d%d%d\n",
-				    w == ui ? 'W' : 'w', !!w->showtabs,
-				    !!w->showstatus, !!w->forced, !!full);
-			} else if (buf->len) {
-				g_string_append(buf, "w\t\n");
-			}
-			savetabs(w, buf);
+	buf = g_string_new(NULL);
+	for (p = windows; p; p = p->next) {
+		w = p->data;
+		if (w->closing || !w->pages)
+			continue;
+		if (restarting || live) {
+			full = gdk_window_get_state(gtk_widget_get_window(
+			    w->win)) & GDK_WINDOW_STATE_FULLSCREEN;
+			g_string_append_printf(buf, "%c\t%d%d%d%d\n",
+			    w == ui ? 'W' : 'w', !!w->showtabs,
+			    !!w->showstatus, !!w->forced, !!full);
+		} else if (buf->len) {
+			g_string_append(buf, "w\t\n");
 		}
-		ok = g_file_set_contents_full(file, buf->str, buf->len,
-		    G_FILE_SET_CONTENTS_CONSISTENT, 0600, NULL);
-		if (!ok)
-			message(ui, "Cannot save session");
-		g_string_free(buf, TRUE);
-	} else if (g_file_get_contents(file, &data, NULL, NULL)) {
-		lines = g_strsplit(data, "\n", -1);
-		restoretabs(ui, lines);
-		g_strfreev(lines);
-		g_free(data);
+		savetabs(w, buf);
 	}
-	g_free(file);
+	ok = buf->len && g_file_set_contents_full(live ? livefile :
+	    sessionfile, buf->str, buf->len, G_FILE_SET_CONTENTS_CONSISTENT |
+	    G_FILE_SET_CONTENTS_DURABLE, 0600, NULL);
+	if (!ok && !live)
+		message(ui, "Cannot save session");
+	g_string_free(buf, TRUE);
 	return ok;
+}
+
+/* Keep recovery separate so :session-load still reads the last :w. */
+static gboolean
+snapshot(void *data)
+{
+	savetimer = 0;
+	if (!restoring && !quitting && active && !active->closing)
+		savesession(active, 1);
+	return G_SOURCE_REMOVE;
+}
+
+static void
+checkpoint(void)
+{
+	if (!private && !restoring && !quitting && !savetimer)
+		savetimer = g_timeout_add(500, snapshot, NULL);
 }
 
 /* Wait for Chromium to release every child window before destroying GTK. */
@@ -3673,11 +3724,15 @@ closeall(Surf *ui)
 
 	if (quitting)
 		return;
-	if (!session(ui, 1) && restarting) {
+	if (savesession(ui, 0)) {
+		unlink(livefile);
+	} else if (restarting) {
 		restarting = 0;
 		return;
 	}
 	quitting = 1;
+	if (savetimer)
+		g_source_remove(savetimer);
 	hidepanel();
 	restorejs();
 	commandfile(1);
@@ -3779,6 +3834,7 @@ darkmode(Surf *ui)
 	Tab *t;
 
 	ui->forced = !ui->forced;
+	checkpoint();
 	for (p = ui->pages; p; p = p->next) {
 		t = p->data;
 		if (!t->closing)
@@ -4314,6 +4370,7 @@ command(Surf *ui, const char *text)
 		newtab(ui, ui->cur->url, 0);
 	} else if (IS("tab-pin")) {
 		ui->cur->pinned = !ui->cur->pinned;
+		checkpoint();
 		tabpos(ui, ui->cur->pinned ? "start" : "end", 1);
 		message(ui, ui->cur->pinned ? "Tab pinned" : "Tab unpinned");
 	} else if (IS("home")) {
@@ -4391,6 +4448,7 @@ command(Surf *ui, const char *text)
 	} else if (IS("js") || IS("images")) {
 		toggle(ui, IS("js"));
 	} else if (IS("status-toggle") || IS("tabs-toggle") || IS("bars-toggle")) {
+		checkpoint();
 		if (!IS("tabs-toggle"))
 			ui->showstatus = !ui->showstatus;
 		if (!IS("status-toggle"))
@@ -4411,7 +4469,10 @@ command(Surf *ui, const char *text)
 	} else if (IS("q") || IS("quit") || IS("wq") || IS("close")) {
 		closeone(ui);
 	} else if (IS("w") || IS("session-save") || IS("session-load")) {
-		session(ui, !IS("session-load"));
+		if (IS("session-load"))
+			loadsession(ui, 0);
+		else
+			savesession(ui, 0);
 	} else if (IS("hint") || g_str_has_prefix(cmd, "hint-")) {
 		hint(ui, cmd, 0);
 	} else if (!action(ui, text, ui->cur->url, ui->cur->title)) {
@@ -5040,6 +5101,8 @@ activated(GtkWidget *w, GdkEventFocus *ev, void *data)
 	Surf *ui = data;
 
 	if (!ui->closing) {
+		if (active != ui)
+			checkpoint();
 		active = ui;
 		if (gtk_widget_get_visible(ui->entry))
 			entryfocus(ui);
@@ -5309,7 +5372,6 @@ loaded(cef_load_handler_t *self, cef_browser_t *browser, cef_frame_t *frame,
 		if (t->marks && !private)
 			showmarks(frame, t->marks == 2);
 	}
-	t->marks = 0;
 	parsed = g_uri_parse(t->url, G_URI_FLAGS_ENCODED, NULL);
 	if (!parsed)
 		goto done;
@@ -5669,6 +5731,8 @@ main(int argc, char **argv)
 
 		if (g_mkdir_with_parents(dir, 0700) < 0)
 			err(1, "%s", dir);
+		sessionfile = g_build_filename(dir, "session", NULL);
+		livefile = g_build_filename(dir, "session.live", NULL);
 		modefile = g_build_filename(dir, "appearance", NULL);
 		if (g_file_get_contents(modefile, &state, NULL, NULL)) {
 			thememode = readmode(g_strstrip(state));
@@ -5765,10 +5829,9 @@ main(int argc, char **argv)
 	keyboard.on_pre_key_event = keyevent;
 	downloads.on_before_download = download;
 	observer.on_dev_tools_method_result = hintresult;
-	if (firsturi == argc)
-		session(ui, 0);
-	if (!ui->cur)
-		load(ui, argv[firsturi], 1);
+	loadsession(ui, 1);
+	if (!ui->cur || (firsturi < argc && *argv[firsturi]))
+		load(active, argv[firsturi], 1);
 	cef_run_message_loop();
 	stopbuttons();
 	chromerestore(1);
@@ -5783,6 +5846,8 @@ main(int argc, char **argv)
 		execv(executable, argv);
 		err(1, "cannot restart %s", executable);
 	}
+	g_free(livefile);
+	g_free(sessionfile);
 	g_free(modefile);
 	g_free(executable);
 	g_free(addonpaths);
