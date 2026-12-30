@@ -291,7 +291,9 @@ source(Surf *ui, void (*callback)(const char *, void *), void *data)
 /* The same X11 root property drives Folio in qutebrowser. */
 static GtkCssProvider *folio;
 static Atom appearance;
-static int dark = -1;
+enum { AUTO = -1, LIGHT, DARK };
+static int dark = AUTO, thememode = AUTO;
+static char *modefile;
 
 static void
 runjs(cef_frame_t *frame, const char *js)
@@ -403,20 +405,22 @@ scheme(void)
 	cef_frame_t *frame;
 	unsigned char *s = NULL;
 	unsigned long n, left;
-	int fmt, night = 0;
+	int fmt, night;
 	char *style;
 	Atom type;
 	GList *p, *q;
 	Tab *t;
 
-	if (XGetWindowProperty(display, DefaultRootWindow(display), appearance,
-	    0, 16, False, AnyPropertyType, &type, &fmt, &n, &left, &s) ==
-	    Success && s && fmt == 8)
-		night = !strcmp(g_strstrip((char *)s), "dark");
-	if (s)
-		XFree(s);
-	if (private)
-		night = 1;
+	night = private ? DARK : thememode;
+	if (night == AUTO) {
+		night = LIGHT;
+		if (XGetWindowProperty(display, DefaultRootWindow(display),
+		    appearance, 0, 16, False, AnyPropertyType, &type, &fmt,
+		    &n, &left, &s) == Success && s && fmt == 8)
+			night = !strcmp(g_strstrip((char *)s), "dark");
+		if (s)
+			XFree(s);
+	}
 	if (night == dark)
 		return;
 	dark = night;
@@ -501,6 +505,37 @@ scheme(void)
 		refresh(ui);
 		paintmenu(ui);
 	}
+}
+
+static int
+readmode(const char *name)
+{
+	if (!strcmp(name, "light"))
+		return LIGHT;
+	if (!strcmp(name, "dark"))
+		return DARK;
+	return AUTO;
+}
+
+static void
+setmode(Surf *ui, const char *arg)
+{
+	int next;
+
+	if (!*arg || !strcmp(arg, "toggle"))
+		arg = dark ? "light" : "dark";
+	next = readmode(arg);
+	if (next == AUTO && strcmp(arg, "auto")) {
+		message(ui, "Expected :theme [toggle|light|dark|auto]");
+		return;
+	}
+	if (!g_file_set_contents_full(modefile, arg, -1,
+	    G_FILE_SET_CONTENTS_CONSISTENT, 0600, NULL)) {
+		message(ui, "Cannot save theme state");
+		return;
+	}
+	thememode = next;
+	scheme();
 }
 
 static GdkFilterReturn
@@ -2282,7 +2317,8 @@ suggest(Surf *ui, const char *text)
 		{ "tor", "Open a Tor window" },
 		{ "i2p", "Open an I2P window" },
 		{ "js", "Toggle JavaScript for this site" },
-		{ "darkmode", "Toggle forced dark mode" },
+		{ "theme", "Toggle the interface between light and dark" },
+		{ "darkmode", "Toggle forced dark mode on webpages" },
 		{ "images", "Toggle images on this site" },
 		{ "readability", "Toggle reader mode" },
 		{ "mpv", "Play the page in mpv" },
@@ -3289,7 +3325,7 @@ command(Surf *ui, const char *text)
 	    g_str_has_prefix(cmd, "bookmark-") || IS("history") ||
 	    IS("go") || IS("ext") || IS("extensions") || IS("w") ||
 	    IS("session-save") || IS("session-load") || IS("restart") ||
-	    IS("window"))) {
+	    IS("window") || IS("theme"))) {
 		message(ui, "Unavailable in private windows");
 	} else if (proxied && (IS("mpv") || IS("zotero") || IS("rss") ||
 	    IS("hint-image") || IS("hint-download") || IS("hint-zotero"))) {
@@ -3420,6 +3456,8 @@ command(Surf *ui, const char *text)
 		h->show_dev_tools(h, &info, NULL, &settings, NULL);
 	} else if (IS("pass") || IS("pp")) {
 		fillform(ui, IS("pp"), !strcmp(arg, "totp"));
+	} else if (IS("theme")) {
+		setmode(ui, arg);
 	} else if (IS("darkmode")) {
 		darkmode(ui);
 	} else if (IS("js") || IS("images")) {
@@ -4557,8 +4595,17 @@ main(int argc, char **argv)
 	}
 	firsturi = optind;
 	dir = g_build_filename(g_get_user_config_dir(), "surf", NULL);
-	if (!private && g_mkdir_with_parents(dir, 0700) < 0)
-		err(1, "%s", dir);
+	if (!private) {
+		char *state;
+
+		if (g_mkdir_with_parents(dir, 0700) < 0)
+			err(1, "%s", dir);
+		modefile = g_build_filename(dir, "appearance", NULL);
+		if (g_file_get_contents(modefile, &state, NULL, NULL)) {
+			thememode = readmode(g_strstrip(state));
+			g_free(state);
+		}
+	}
 	historyfile = g_build_filename(dir, "history.txt", NULL);
 	cmdfile = g_build_filename(dir, "cmd-history", NULL);
 	if (!scriptfile)
@@ -4666,6 +4713,7 @@ main(int argc, char **argv)
 		execv(executable, argv);
 		err(1, "cannot restart %s", executable);
 	}
+	g_free(modefile);
 	g_free(executable);
 	g_free(addonpaths);
 	g_strfreev(argv);

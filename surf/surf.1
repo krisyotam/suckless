@@ -172,6 +172,10 @@ Right-click for options or details. Icons with no popup open options or
 details directly. A popup does not grant activeTab or dispatch onClicked.
 Private windows have no extension icons.
 .TP
+.B :theme [toggle|light|dark|auto]
+Switch the current interface theme between light and dark in all normal
+windows. With no argument, toggle the state. Use auto to follow the desktop.
+.TP
 .B :js, :images, :darkmode
 Toggle JavaScript or images for the current site, or dark mode for the tab.
 .TP
@@ -201,9 +205,9 @@ qutebrowser proxy settings on ports 9052 (SOCKS5) and 4444 (HTTP).
 Use :js to toggle JavaScript per site. Chromium remains identifiable.
 Use Tor Browser for anonymity.
 .SH APPEARANCE
-The normal interface follows the X root property _SRS_APPEARANCE.
-A value of dark chooses Night, otherwise Surf uses Folio Minimal.
-The ,dm toggle changes forced web rendering independently.
+By default, the light and dark states of Folio follow the X root property
+_SRS_APPEARANCE. Surf saves a manual choice in its appearance file.
+Page styles and forced dark rendering are independent of this choice.
 .SH FILES
 Settings, quickmarks, bookmarks, history.txt, session, extensions,
 script.js, styles and the optional adblock file live under

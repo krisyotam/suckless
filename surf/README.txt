@@ -88,8 +88,11 @@ Surf writes its own files under $XDG_CONFIG_HOME/surf and Chromium uses
 $XDG_DATA_HOME/surf/cef. A second launch opens a tab in the running profile.
 The history menu reads qutebrowser's completion database read-only.
 In the prompt, Ctrl-p and Ctrl-n recall commands. Ctrl-w removes a word.
-The Folio light and dark palettes follow _SRS_APPEARANCE on the X root
-window. The ,dm shortcut independently toggles forced page darkening.
+Type :theme to switch between the light and dark states of Folio in all
+normal windows. Use :theme light or :theme dark to set a state directly.
+Surf remembers the choice. Use :theme auto to follow _SRS_APPEARANCE on
+the X root window again. The ,dm shortcut controls forced page darkening
+independently.
 Use xb for the bottom status line, xt for the top strip and xx for both.
 
 Private windows
