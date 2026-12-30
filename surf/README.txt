@@ -42,7 +42,11 @@ Tab and Shift-Tab cycle matches. Escape returns to browsing.
 
 Extensions
 
-Use unpacked Chromium extensions from trusted sources. The registry is
+Surf pins new Chrome Web Store extensions to the right of the tabs.
+Use "Pin to toolbar" in the extension's details at chrome://extensions
+to hide or restore an icon. These changes take effect immediately.
+
+For unpacked extensions, use trusted sources. The registry is
 $XDG_CONFIG_HOME/surf/extensions (normally ~/.config/surf/extensions).
 Each INI group has an absolute path and an enabled boolean. The directory
 must contain manifest.json. The directory basename becomes the name.

@@ -41,7 +41,7 @@ metadata(const char *dir)
 	g_assert_true(g_file_set_contents("two words/menu file.html", "",
 	    -1, NULL));
 	g_assert_true(g_file_set_contents("two words/prefs.html", "", -1, NULL));
-	a = addonread(dir);
+	a = addonread(dir, NULL);
 	g_assert_nonnull(a);
 	g_assert_cmpstr(a->name, ==, "Sample");
 	path = g_build_filename(dir, "icon.png", NULL);
@@ -55,11 +55,22 @@ metadata(const char *dir)
 	g_free(path);
 	addonfree(a);
 
+	/* A profile install keeps its ID across version directories. */
+	a = addonread(dir, "abcdefghijklmnopabcdefghijklmnop");
+	g_assert_nonnull(a);
+	g_assert_cmpstr(a->popup, ==, "chrome-extension://"
+	    "abcdefghijklmnopabcdefghijklmnop/menu%20file.html");
+	g_assert_cmpstr(a->options, ==, "chrome-extension://"
+	    "abcdefghijklmnopabcdefghijklmnop/prefs.html");
+	g_assert_cmpstr(a->details, ==, "chrome://extensions/?id="
+	    "abcdefghijklmnopabcdefghijklmnop");
+	addonfree(a);
+
 	g_assert_true(g_file_set_contents("two words/manifest.json", invalid,
 	    -1, NULL));
 	g_assert_cmpint(symlink("../test/manifest.json", "two words/link.html"),
 	    ==, 0);
-	a = addonread(dir);
+	a = addonread(dir, NULL);
 	g_assert_nonnull(a);
 	g_assert_cmpstr(a->name, ==, "two words");
 	g_assert_null(a->icon);
@@ -69,7 +80,7 @@ metadata(const char *dir)
 	addonfree(a);
 	g_assert_true(g_file_set_contents("two words/manifest.json", "bad",
 	    -1, NULL));
-	g_assert_null(addonread(dir));
+	g_assert_null(addonread(dir, NULL));
 	unlink("two words/link.html");
 	unlink("two words/icon.png");
 	unlink("two words/menu file.html");

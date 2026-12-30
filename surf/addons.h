@@ -1,4 +1,4 @@
-/* See LICENSE. Metadata for a loaded, unpacked Chromium extension. */
+/* See LICENSE. Metadata for a loaded Chromium extension. */
 #ifndef __SAFE_C__
 #define __null_terminated
 #define _Owned
@@ -13,9 +13,10 @@ typedef struct {
 } Addon;
 
 #ifdef __SAFE_C__
-__unsafe Addon *_Owned _Nullable addonread(const char *path);
+__unsafe Addon *_Owned _Nullable addonread(const char *path,
+    const char *_Nullable id);
 __unsafe void addonfree(void *_Owned data);
 #else
-Addon *addonread(const char *path);
+Addon *addonread(const char *path, const char *id);
 void addonfree(void *data);
 #endif

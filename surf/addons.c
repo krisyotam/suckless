@@ -1,4 +1,4 @@
-/* See LICENSE. Read local presentation data for an unpacked extension. */
+/* See LICENSE. Read local presentation data for a Chromium extension. */
 #include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
@@ -141,7 +141,7 @@ extensionid(const char *dir, const char *_Nullable key)
 }
 
 __unsafe Addon *_Owned _Nullable
-addonread(const char *path)
+addonread(const char *path, const char *_Nullable installed)
 {
 	JsonParser *parser;
 	JsonObject *manifest, *action;
@@ -172,7 +172,8 @@ addonread(const char *path)
 	options = string(object(manifest, "options_ui"), "page");
 	if (!options)
 		options = string(manifest, "options_page");
-	id = extensionid(dir, string(manifest, "key"));
+	id = installed ? (g_strdup)(installed) :
+	    extensionid(dir, string(manifest, "key"));
 	a = g_new0(Addon, 1);
 	name = string(manifest, "name");
 	a->name = !name || !strncmp(name, "__MSG_", 6) ?

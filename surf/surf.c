@@ -528,12 +528,18 @@ lookup(cef_browser_t *browser)
 /* The tab strip and extension actions share one row. */
 static GtkWidget *strip, *pagesbox;
 static char *addonpaths;
+static cef_registration_t *installs, *pins;
+static cef_preference_manager_t *addonprefs;
+static GHashTable *installed;
+static unsigned int addonidle;
 static GtkWidget *panel, *anchor, *nextbutton;
 static cef_browser_t *panelbrowser;
 static cef_browser_host_t *panelhost;
 static cef_client_t panelclient = { .base = BASE(cef_client_t) };
 static int dismissing;
-static int panelfocus;
+static int panelfocus, measurewidth;
+enum { PANELMIN = 240 };
+static const cef_size_t panelmax = { 620, 720 };
 
 /* Chrome may create a native window for an extension's tabs.create().
  * Redirect those navigations into the same Surf window. */
@@ -786,9 +792,21 @@ static int
 panelresize(cef_display_handler_t *self, cef_browser_t *browser,
     const cef_size_t *size)
 {
+	cef_size_t min = { size->width, 70 };
+
 	DROP(browser);
-	if (panelhost && !dismissing)
+	if (panelhost && !dismissing) {
+		/* Fixed-width popups can report the minimum once their
+		 * contents switch to absolute positioning. */
+		if (measurewidth && size->width > PANELMIN) {
+			measurewidth = 0;
+			panelhost->set_auto_resize_enabled(panelhost, 0, &min,
+			    &panelmax);
+			panelhost->set_auto_resize_enabled(panelhost, 1, &min,
+			    &panelmax);
+		}
 		placepanel(size->width, size->height);
+	}
 	return 1;
 }
 
@@ -830,7 +848,7 @@ showpanel(GtkWidget *button, const char *url)
 {
 	cef_browser_settings_t settings = { 0 };
 	cef_window_info_t info = { 0 };
-	cef_size_t min = { 240, 70 }, max = { 620, 720 };
+	cef_size_t min = { PANELMIN, 70 };
 	cef_string_t addr;
 	XWindowAttributes attrs;
 
@@ -838,6 +856,7 @@ showpanel(GtkWidget *button, const char *url)
 	if (cur->window)
 		cur->window->activate(cur->window);
 	anchor = button;
+	measurewidth = g_object_get_data(G_OBJECT(button), "store") != NULL;
 	panel = gtk_window_new(GTK_WINDOW_POPUP);
 	gtk_window_set_transient_for(GTK_WINDOW(panel), GTK_WINDOW(win));
 	gtk_widget_set_visual(panel, gtk_widget_get_visual(win));
@@ -868,7 +887,7 @@ showpanel(GtkWidget *button, const char *url)
 		return;
 	}
 	panelhost = panelbrowser->get_host(panelbrowser);
-	panelhost->set_auto_resize_enabled(panelhost, 1, &min, &max);
+	panelhost->set_auto_resize_enabled(panelhost, 1, &min, &panelmax);
 	panelhost->set_focus(panelhost, 1);
 }
 
@@ -896,40 +915,255 @@ addonpress(GtkWidget *button, GdkEventButton *ev, void *data)
 	return TRUE;
 }
 
-static void
-addbuttons(void)
+static GtkWidget *
+addbutton(const char *path, const char *id)
 {
 	GdkPixbuf *pix;
 	GtkWidget *button, *icon;
 	Addon *a;
+
+	if (!(a = addonread(path, id)))
+		return NULL;
+	pix = a->icon ? gdk_pixbuf_new_from_file_at_scale(a->icon,
+	    16, 16, TRUE, NULL) : NULL;
+	if (pix) {
+		icon = gtk_image_new_from_pixbuf(pix);
+		g_object_unref(pix);
+	} else {
+		icon = gtk_image_new_from_icon_name("application-x-addon",
+		    GTK_ICON_SIZE_MENU);
+	}
+	button = gtk_button_new();
+	gtk_widget_set_focus_on_click(button, FALSE);
+	gtk_widget_set_name(button, "addon");
+	gtk_widget_set_tooltip_text(button, a->name);
+	gtk_container_add(GTK_CONTAINER(button), icon);
+	g_object_set_data_full(G_OBJECT(button), "addon", a, addonfree);
+	g_signal_connect(button, "button-press-event",
+	    G_CALLBACK(addonpress), a);
+	gtk_box_pack_start(GTK_BOX(tabs), button, FALSE, FALSE, 0);
+	if (id)
+		g_object_set_data_full(G_OBJECT(button), "store",
+		    g_strdup(path), g_free);
+	gtk_widget_show_all(button);
+	return button;
+}
+
+/* Chromium stores a relative ID/version path for profile installations.
+ * Never pass these directories back to --load-extension. */
+static char *
+storepath(cef_dictionary_value_t *ext, const char *id, int *disabled)
+{
+	cef_string_userfree_t value;
+	cef_string_t key;
+	cef_list_value_t *reasons;
+	char *path, *dir = NULL;
+
+	if (strlen(id) != 32 || strspn(id, "abcdefghijklmnop") != 32)
+		return NULL;
+	key = utf16("disable_reasons");
+	reasons = ext->get_list(ext, &key);
+	*disabled = reasons ? reasons->get_size(reasons) != 0 :
+	    ext->get_int(ext, &key) != 0;
+	if (reasons)
+		DROP(reasons);
+	cef_string_clear(&key);
+	key = utf16("path");
+	value = ext->get_string(ext, &key);
+	cef_string_clear(&key);
+	if (!value)
+		return NULL;
+	path = utf8(value);
+	cef_string_userfree_free(value);
+	if (!strncmp(path, id, 32) && path[32] == '/' && path[33] &&
+	    !strchr(path + 33, '/') && strcmp(path + 33, ".") &&
+	    strcmp(path + 33, ".."))
+		dir = g_build_filename(g_get_user_data_dir(), "surf", "cef",
+		    "Default", "Extensions", path, NULL);
+	g_free(path);
+	return dir;
+}
+
+static int
+ispinned(cef_list_value_t *list, const cef_string_t *id)
+{
+	cef_string_userfree_t item;
+	size_t i;
+	int same;
+
+	for (i = 0; i < list->get_size(list); i++) {
+		if (!(item = list->get_string(list, i)))
+			continue;
+		same = !cef_string_utf16_cmp(item, id);
+		cef_string_userfree_free(item);
+		if (same)
+			return 1;
+	}
+	return 0;
+}
+
+static void
+removebutton(void *button)
+{
+	if (!button)
+		return;
+	if (button == nextbutton)
+		nextbutton = NULL;
+	if (button == anchor) {
+		hidepanel();
+		anchor = NULL;
+	}
+	gtk_widget_destroy(button);
+}
+
+/* Keep an ID even when disabled or unpinned so only new installs get
+ * pinned. Reuse the widget while its version directory is unchanged. */
+static int
+storebuttons(cef_dictionary_value_t *settings, cef_list_value_t *list)
+{
+	cef_dictionary_value_t *ext;
+	cef_string_t id = { 0 };
+	cef_string_list_t keys;
+	GHashTable *buttons;
+	GtkWidget *button;
+	char *name, *path;
+	void *old;
+	size_t i, n;
+	int changed = 0, disabled;
+
+	buttons = g_hash_table_new_full(g_str_hash, g_str_equal, g_free,
+	    removebutton);
+	keys = cef_string_list_alloc();
+	settings->get_keys(settings, keys);
+	n = cef_string_list_size(keys);
+	for (i = 0; i < n; i++) {
+		cef_string_list_value(keys, i, &id);
+		ext = settings->get_dictionary(settings, &id);
+		name = utf8(&id);
+		path = ext ? storepath(ext, name, &disabled) : NULL;
+		if (ext)
+			DROP(ext);
+		if (!path) {
+			cef_string_clear(&id);
+			g_free(name);
+			continue;
+		}
+		if (disabled) {
+			g_clear_pointer(&path, g_free);
+		} else if (!ispinned(list, &id)) {
+			if (installed && !g_hash_table_contains(installed, name)
+			    && list->set_string(list, list->get_size(list), &id))
+				changed = 1;
+			else
+				g_clear_pointer(&path, g_free);
+		}
+		cef_string_clear(&id);
+		button = installed ? g_hash_table_lookup(installed, name) : NULL;
+		if (path && button && !strcmp(path,
+		    g_object_get_data(G_OBJECT(button), "store"))) {
+			g_hash_table_steal_extended(installed, name, &old, NULL);
+			g_free(old);
+		} else {
+			button = path ? addbutton(path, name) : NULL;
+		}
+		g_hash_table_insert(buttons, name, button);
+		g_free(path);
+	}
+	cef_string_list_free(keys);
+	if (installed)
+		g_hash_table_unref(installed);
+	installed = buttons;
+	return changed;
+}
+
+static gboolean
+syncbuttons(void *data)
+{
+	cef_preference_manager_t *prefs = data;
+	cef_dictionary_value_t *settings;
+	cef_string_t key, pin, error = { 0 };
+	cef_value_t *state, *value;
+	cef_list_value_t *list;
+
+	addonidle = 0;
+	if (quitting)
+		return G_SOURCE_REMOVE;
+	key = utf16("extensions.settings");
+	pin = utf16("extensions.pinned_extensions");
+	state = prefs->get_preference(prefs, &key);
+	value = prefs->get_preference(prefs, &pin);
+	settings = state ? state->get_dictionary(state) : NULL;
+	list = value ? value->get_list(value) : NULL;
+	if (settings && list && storebuttons(settings, list)) {
+		if (!prefs->set_preference(prefs, &pin, value, &error))
+			warnx("cannot pin Chromium extension");
+		cef_string_clear(&error);
+		value = NULL;
+	}
+	if (settings)
+		DROP(settings);
+	if (list)
+		DROP(list);
+	if (value)
+		DROP(value);
+	if (state)
+		DROP(state);
+	cef_string_clear(&pin);
+	cef_string_clear(&key);
+	return G_SOURCE_REMOVE;
+}
+
+static void
+addonchanged(cef_preference_observer_t *self, const cef_string_t *key)
+{
+	if (!addonidle && !quitting)
+		addonidle = g_idle_add(syncbuttons, addonprefs);
+}
+
+static void
+addbuttons(void)
+{
+	static cef_preference_observer_t changes = {
+		.base = BASE(cef_preference_observer_t),
+		.on_preference_changed = addonchanged
+	};
+	cef_request_context_t *ctx;
+	cef_string_t key;
 	char **paths, **p;
 
-	if (!addonpaths)
+	if (private)
 		return;
-	paths = g_strsplit(addonpaths, ",", -1);
-	for (p = paths; *p; p++) {
-		if (!(a = addonread(*p)))
-			continue;
-		pix = a->icon ? gdk_pixbuf_new_from_file_at_scale(a->icon,
-		    16, 16, TRUE, NULL) : NULL;
-		if (pix) {
-			icon = gtk_image_new_from_pixbuf(pix);
-			g_object_unref(pix);
-		} else {
-			icon = gtk_image_new_from_icon_name("application-x-addon",
-			    GTK_ICON_SIZE_MENU);
-		}
-		button = gtk_button_new();
-		gtk_widget_set_focus_on_click(button, FALSE);
-		gtk_widget_set_name(button, "addon");
-		gtk_widget_set_tooltip_text(button, a->name);
-		gtk_container_add(GTK_CONTAINER(button), icon);
-		g_object_set_data_full(G_OBJECT(button), "addon", a, addonfree);
-		g_signal_connect(button, "button-press-event",
-		    G_CALLBACK(addonpress), a);
-		gtk_box_pack_start(GTK_BOX(tabs), button, FALSE, FALSE, 0);
+	if (addonpaths) {
+		paths = g_strsplit(addonpaths, ",", -1);
+		for (p = paths; *p; p++)
+			addbutton(*p, NULL);
+		g_strfreev(paths);
 	}
-	g_strfreev(paths);
+	ctx = cef_request_context_get_global_context();
+	addonprefs = &ctx->base;
+	key = utf16("extensions.settings");
+	installs = addonprefs->add_preference_observer(addonprefs, &key,
+	    &changes);
+	cef_string_clear(&key);
+	key = utf16("extensions.pinned_extensions");
+	pins = addonprefs->add_preference_observer(addonprefs, &key, &changes);
+	cef_string_clear(&key);
+	syncbuttons(addonprefs);
+}
+
+static void
+stopbuttons(void)
+{
+	if (installs)
+		DROP(installs);
+	if (pins)
+		DROP(pins);
+	if (addonidle)
+		g_source_remove(addonidle);
+	if (installed)
+		g_hash_table_unref(installed);
+	if (addonprefs)
+		DROP(addonprefs);
 }
 
 /* Coordinates are relative to a single 26-pixel tab cell. */
@@ -1363,8 +1597,8 @@ newtab(const char *url, int background)
 	gtk_widget_show(t->view);
 	gtk_widget_realize(t->view);
 	info.size = sizeof(info);
-	info.runtime_style = addonpaths ? CEF_RUNTIME_STYLE_CHROME :
-	    CEF_RUNTIME_STYLE_ALLOY;
+	info.runtime_style = private ? CEF_RUNTIME_STYLE_ALLOY :
+	    CEF_RUNTIME_STYLE_CHROME;
 	info.parent_window = GDK_WINDOW_XID(gtk_widget_get_window(t->view));
 	info.bounds.width = gtk_widget_get_allocated_width(stack);
 	info.bounds.height = gtk_widget_get_allocated_height(stack);
@@ -1385,7 +1619,7 @@ newtab(const char *url, int background)
 	if (!t->browser)
 		errx(1, "cannot create CEF browser");
 	t->host = t->browser->get_host(t->browser);
-	if (addonpaths) {
+	if (!private) {
 		cef_browser_view_t *bv;
 
 		t->browser->base.add_ref(&t->browser->base);
@@ -3692,7 +3926,7 @@ chromerestore(int restore)
 	cef_string_t key, error = { 0 };
 	cef_value_t *value;
 
-	if (!addonpaths)
+	if (private)
 		return;
 	ctx = cef_request_context_get_global_context();
 	prefs = &ctx->base;
@@ -3874,6 +4108,7 @@ main(int argc, char **argv)
 	if (!cur)
 		load(argv[optind], 1);
 	cef_run_message_loop();
+	stopbuttons();
 	chromerestore(1);
 	restorejs();
 	cef_shutdown();
