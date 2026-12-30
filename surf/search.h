@@ -17,3 +17,5 @@ void bookmarklist(const char *filter,
     void (*emit)(void *, const char *, const char *), void *data);
 #endif
 int bookmark(const char *url);
+void enginelist(void (*emit)(void *, const char *, const char *), void *data);
+int unbookmark(const char *url);

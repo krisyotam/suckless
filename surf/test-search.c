@@ -28,10 +28,42 @@ count(void *data, const char *name, const char *url)
 	(*matches)++;
 }
 
+static void
+engine(void *data, const char *name, const char *pattern)
+{
+	GString *names = data;
+	char *query, *url, *expected, **parts;
+
+	g_assert_cmpstr(name, !=, "DEFAULT");
+	if (names->len)
+		g_assert_cmpstr(strrchr(names->str, ' ') + 1, <, name);
+	g_string_append_c(names, ' ');
+	g_string_append(names, name);
+	parts = g_strsplit(pattern, "{}", -1);
+	g_assert_cmpint(g_strv_length(parts), ==, 2);
+	query = g_strconcat(name, " test", NULL);
+	url = resolve(query);
+	expected = g_strjoinv("test", parts);
+	g_assert_cmpstr(url, ==, expected);
+	g_free(expected);
+	g_free(url);
+	g_free(query);
+	g_strfreev(parts);
+}
+
+static void
+record(void *data, const char *first, const char *second)
+{
+	GString *s = data;
+
+	g_string_append_printf(s, "%s %s\n", first, second);
+}
+
 int
 main(void)
 {
 	char *dir, *url;
+	GString *s;
 	int matches = 0;
 	const char *inherited = "\n  \t\r\ninvalid\n"
 	    "two words https://qute.test/\r\n"
@@ -42,6 +74,10 @@ main(void)
 	g_assert_true(g_setenv("XDG_CONFIG_HOME", dir, TRUE));
 	g_assert_cmpstr(g_get_user_config_dir(), ==, dir);
 	g_assert_cmpint(chdir(dir), ==, 0);
+	s = g_string_new(NULL);
+	enginelist(engine, s);
+	g_assert_true(g_str_has_prefix(s->str, " !aa !arx !at !bzz "));
+	g_string_free(s, TRUE);
 	check(NULL, "about:blank");
 	check("", "about:blank");
 	check("  docs.test  ", "https://docs.test");
@@ -73,6 +109,11 @@ main(void)
 	url = markget("two words");
 	g_assert_cmpstr(url, ==, "https://surf.test/");
 	g_free(url);
+	s = g_string_new(NULL);
+	marklist(NULL, record, s);
+	g_assert_cmpstr(s->str, ==, "two words https://surf.test/\n"
+	    "letters https://last.test/\nnext https://next.test/\n");
+	g_string_free(s, TRUE);
 	marklist("two", count, &matches);
 	g_assert_cmpint(matches, ==, 1);
 	g_assert_null(markget("absent"));
@@ -97,6 +138,12 @@ main(void)
 	bookmarklist("Title", count, &matches);
 	g_assert_cmpint(matches, ==, 1);
 
+	g_assert_true(unbookmark("https://surf.test/"));
+	g_assert_false(unbookmark("https://other.test/"));
+	s = g_string_new(NULL);
+	bookmarklist(NULL, record, s);
+	g_assert_cmpstr(s->str, ==, "https://other.test/ Title goes here\n");
+	g_string_free(s, TRUE);
 	unlink("qutebrowser/bookmarks/urls");
 	rmdir("qutebrowser/bookmarks");
 	unlink("qutebrowser/quickmarks");

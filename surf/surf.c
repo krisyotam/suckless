@@ -11,6 +11,7 @@
 #include <sqlite3.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <include/capi/cef_app_capi.h>
@@ -57,6 +58,8 @@ typedef struct {
 	char *title;
 	cef_registration_t *registration;
 	int pending;
+	int metrics;
+	int marks;
 	int mode;
 	int closing;
 	int pinned;
@@ -71,17 +74,24 @@ struct Surf {
 	GtkWidget *status;
 	GtkWidget *tabs;
 	GtkWidget *menu;
-	GtkWidget *heading;
+	GtkWidget *list;
+	GtkWidget *context;
+	GtkWidget *keyhint;
+	unsigned int keytimer;
+	GtkWidget *scrollbar;
+	GtkAdjustment *scroll;
+	const char *heading;
+	char **words;
 	GtkWidget *strip;
 	GtkWidget *pagesbox;
-	GtkWidget *rows[24];
-	GtkWidget *names[24];
-	GtkWidget *urls[24];
+	int number;
 	Window xid;
 	GList *pages;
 	GList *cursor;
 	Tab *cur;
 	Tab *previous;
+	GList *trail;
+	GList *position;
 	Tab *dragtab;
 	GHashTable *installed;
 	GArray *choices;
@@ -98,7 +108,9 @@ struct Surf {
 	unsigned int generation;
 	unsigned int dragtimer;
 	int closing;
-	int nchoices;
+	int column;
+	int preferred;
+	int kind;
 	int selected;
 	int cycling;
 	int findforward;
@@ -110,8 +122,6 @@ struct Surf {
 	int passthrough;
 	int styles;
 	int forced;
-	int quick;
-	int first;
 	int dragstart;
 	int dragoffset;
 	int dragx;
@@ -140,6 +150,8 @@ static void queueopen(Surf *ui, char *url);
 static void refresh(Surf *ui);
 static const char *stripcolor(void);
 static void paintmenu(Surf *ui);
+static void endkeys(Surf *ui);
+static void changed(GtkEntry *e, void *data);
 static void find(Surf *ui, const char *text, int forward, int next);
 static void closeall(Surf *ui);
 static void restorejs(void);
@@ -305,7 +317,6 @@ runjs(cef_frame_t *frame, const char *js)
 	cef_string_clear(&code);
 }
 
-
 int
 samestyle(Surf *ui, const char *name)
 {
@@ -349,7 +360,6 @@ blank(cef_frame_t *frame)
 	    "if(location.href==='about:blank')"
 	    "document.documentElement.style.backgroundColor='#ffffff'");
 }
-
 
 static void
 emulate(Tab *t, const char *commandname, const char *params)
@@ -433,6 +443,8 @@ scheme(void)
 	    "label, entry {font: 13px monospace; padding: 1px 5px;"
 	    "color: @text; background: @paper; border-radius: 0;"
 	    "border: none; box-shadow: none; min-height: 18px;}"
+	    "#keyhint {color: @ink; background: @panel; padding: 6px;"
+	    "border-radius: 0 6px 0 0;}"
 	    "#tabs, #status, #message {color: @ink; background: @panel;}"
 	    "#tabs {color: @muted; background: %s; padding: 0 2px; min-height: 26px;}"
 	    "#tabs scrolledwindow, #tabs viewport, #tabs box {"
@@ -444,12 +456,11 @@ scheme(void)
 	    "#insert {color: %s; background: %s;}"
 	    "#pass {color: @link; background: %s;}"
 	    "#completion {background: @stripe;}"
-	    "#category {background: @panel; color: @ink; font-weight: bold;"
-	    "border: 1px solid @edge; border-width: 1px 0; padding: 0 5px;}"
-	    "#completion #even label {background: @stripe;}"
-	    "#completion #sel label {color: @text; background: @selected;"
-	    "border: 1px solid @edge; border-width: 1px 0; padding: 0 5px;}"
-	    "entry {border-top: 1px solid @edge; caret-color: @text;}"
+	    "#completion scrollbar, #completion trough {background:@panel;"
+	    "border:0; padding:0; min-width:12px;}"
+	    "#completion slider {background:@muted; border:0; margin:2px;"
+	    "border-radius:0; min-width:8px; min-height:30px;}"
+	    "entry, #context {border-top: 1px solid @edge; caret-color: @text;}"
 	    "entry selection, menuitem:hover {color: @text; background: @selected;}"
 	    "menu, menuitem, tooltip {color: @text; background: @paper;}",
 	    dark ? "#161616" : "#ffffff", dark ? "#e6e6e3" : "#191918",
@@ -468,12 +479,7 @@ scheme(void)
 		    "color:#d0d0d0; border-color:%s;}"
 		    "#tabs {color:#9a9a9a; border-bottom:1px solid %s;}"
 		    "#status {color:#7fb07f;}"
-		    "#completion, #completion #even label {background:#101010;}"
-		    "#completion label {background:#0c0c0c; color:#d0d0d0;}"
-		    "#completion #category {color:#7fb07f; background:#141414;"
-		    "border-color:%s;}"
-		    "#completion #sel label {background:#141414; color:#d0d0d0;"
-		    "border-color:#262626;}"
+		    "#completion {background:#101010; border-color:%s;}"
 		    "#insert {background:#1d2b1d; color:#d0d0d0;}"
 		    "#pass {background:%s; color:#d0d0d0;}",
 		    normal, proxied ? "#9b6fc0" : "#8a8a8a",
@@ -554,7 +560,6 @@ watchtheme(Surf *ui)
 	GdkWindow *root;
 
 	gtk_widget_set_name(ui->menu, "completion");
-	gtk_widget_set_name(ui->heading, "category");
 	gtk_widget_set_name(ui->tabs, "tabs");
 	gtk_widget_set_name(ui->status, "status");
 	if (folio)
@@ -1826,7 +1831,8 @@ resize(GtkWidget *view, GtkAllocation *rect, Tab *t)
 static void
 focus(Surf *ui)
 {
-	if (!ui->cur || ui->cur->closing || ui->closing)
+	if (!ui->cur || ui->cur->closing || ui->closing ||
+	    gtk_widget_get_visible(ui->entry))
 		return;
 	gtk_widget_grab_focus(ui->cur->view);
 	ui->cur->host->set_focus(ui->cur->host, 1);
@@ -1840,6 +1846,7 @@ selecttab(Surf *ui, Tab *t)
 	if (!t || t->closing || ui->closing)
 		return;
 	enddrag(ui);
+	endkeys(ui);
 	hidepanel();
 	if (ui->cur && ui->cur != t && !ui->cur->closing) {
 		ui->cur->host->set_focus(ui->cur->host, 0);
@@ -1848,6 +1855,15 @@ selecttab(Surf *ui, Tab *t)
 	}
 	if (ui->cur && ui->cur != t && !ui->cur->closing)
 		ui->previous = ui->cur;
+	if (!ui->position || ui->position->data != t) {
+		while (ui->position && ui->position->next)
+			ui->trail = g_list_delete_link(ui->trail,
+			    ui->position->next);
+		ui->trail = g_list_append(ui->trail, t);
+		ui->position = g_list_last(ui->trail);
+		if (g_list_length(ui->trail) > 100)
+			ui->trail = g_list_delete_link(ui->trail, ui->trail);
+	}
 	ui->generation++;
 	ui->cur = t;
 	ui->chord[0] = ui->count = ui->passthrough = 0;
@@ -1969,6 +1985,9 @@ closed(cef_life_span_handler_t *self, cef_browser_t *browser)
 	ui->pages = g_list_delete_link(ui->pages, p);
 	if (ui->previous == t)
 		ui->previous = NULL;
+	if (ui->position && ui->position->data == t)
+		ui->position = NULL;
+	ui->trail = g_list_remove_all(ui->trail, t);
 	if (ui->cur == t) {
 		ui->cur = NULL;
 		if (!ui->closing)
@@ -1987,10 +2006,14 @@ closed(cef_life_span_handler_t *self, cef_browser_t *browser)
 	ui->lastclosed = t->url;
 	g_free(t->title);
 	g_free(t);
-	if (!ui->pages)
+	if (!ui->pages) {
 		finish(ui);
-	else
+	} else {
 		refresh(ui);
+		if (gtk_widget_get_visible(ui->entry) && ui->prefix &&
+		    g_str_has_prefix(ui->prefix, ":tab-"))
+			changed(GTK_ENTRY(ui->entry), ui);
+	}
 }
 
 static void
@@ -2006,6 +2029,16 @@ tabpos(Surf *ui, const char *arg, int move)
 	pos = g_list_index(ui->pages, ui->cur);
 	start = move && !ui->cur->pinned ? pincount(ui) : 0;
 	last = move && ui->cur->pinned ? pincount(ui) - 1 : total - 1;
+	if (!move && ui->position && (!strcmp(arg, "stack-prev") ||
+	    !strcmp(arg, "stack-next"))) {
+		p = !strcmp(arg, "stack-prev") ?
+		    ui->position->prev : ui->position->next;
+		if (p) {
+			ui->position = p;
+			selecttab(ui, p->data);
+		}
+		return;
+	}
 	if (!move && !strcmp(arg, "last")) {
 		selecttab(ui, ui->previous);
 		return;
@@ -2047,6 +2080,41 @@ tabpos(Surf *ui, const char *arg, int move)
 	}
 }
 
+static Tab *
+tabmatch(Surf *ui, const char *arg)
+{
+	GList *p, *q;
+	Surf *w;
+	Tab *t;
+	char *end;
+	gint64 id, index;
+
+	id = g_ascii_strtoll(arg, &end, 10);
+	if (*arg && !*end)
+		return id > 0 && id <= g_list_length(ui->pages) ?
+		    g_list_nth_data(ui->pages, id - 1) : NULL;
+	if (end != arg && *end == '/') {
+		index = g_ascii_strtoll(end + 1, &end, 10);
+		for (q = windows; q; q = q->next) {
+			w = q->data;
+			if (!w->closing && id == w->number && !*end &&
+			    index > 0 && index <= g_list_length(w->pages))
+				return g_list_nth_data(w->pages, index - 1);
+		}
+		return NULL;
+	}
+	for (q = windows; q && *arg; q = q->next) {
+		w = q->data;
+		for (p = w->pages; p; p = p->next) {
+			t = p->data;
+			if (!t->closing && (g_str_match_string(arg, t->title,
+			    TRUE) || g_str_match_string(arg, t->url, TRUE)))
+				return t;
+		}
+	}
+	return NULL;
+}
+
 static void
 onlytab(Surf *ui)
 {
@@ -2078,10 +2146,15 @@ find(Surf *ui, const char *text, int forward, int next)
 	cef_string_clear(&term);
 }
 
+enum { LINE = 21 };
+enum { ENGINES, MARKS, BOOKS, HISTORY, FILES, TABS, COMMANDS, SPECIAL };
+
 typedef struct {
-	char *text;
 	char *name;
-	char *url;
+	char *value;
+	char *detail;
+	char *folded;
+	int kind;
 } Choice;
 
 static void
@@ -2089,131 +2162,398 @@ freechoice(void *data)
 {
 	Choice *item = data;
 
-	g_free(item->text);
 	g_free(item->name);
-	g_free(item->url);
+	g_free(item->value);
+	g_free(item->detail);
+	g_free(item->folded);
+}
+
+static Choice *
+choice(Surf *ui, int index)
+{
+	return &g_array_index(ui->choices, Choice, index);
 }
 
 static void
-offer(void *data, const char *name, const char *url)
+category(Surf *ui, int kind, const char *heading)
+{
+	ui->kind = kind;
+	ui->heading = heading;
+}
+
+static int
+matches(Surf *ui, const char *text)
+{
+	char *lower;
+	int i;
+
+	if (!*ui->filter)
+		return 1;
+	lower = g_utf8_casefold(text, -1);
+	for (i = 0; ui->words[i]; i++)
+		if (!strstr(lower, ui->words[i]))
+			break;
+	g_free(lower);
+	return !ui->words[i];
+}
+
+/* The first column is always the text inserted on completion. */
+static void
+row(Surf *ui, const char *name, const char *value, const char *detail)
+{
+	Choice item = { 0 };
+
+	item.kind = ui->kind;
+	if (ui->heading) {
+		item.name = g_strdup(ui->heading);
+		g_array_append_val(ui->choices, item);
+		ui->heading = NULL;
+		ui->preferred = ui->choices->len;
+	}
+	item.name = g_strdup(name);
+	item.value = g_strdup(value);
+	item.detail = g_strdup(detail);
+	if (*ui->filter && ui->kind != HISTORY &&
+	    g_str_has_prefix(name, ui->filter)) {
+		g_array_insert_val(ui->choices, ui->preferred, item);
+		ui->preferred++;
+	} else {
+		g_array_append_val(ui->choices, item);
+	}
+}
+
+static void
+offer(void *data, const char *name, const char *value)
 {
 	Surf *ui = data;
-	Choice item;
 
-	item.text = g_strconcat(ui->prefix, ui->quick ? name : url, NULL);
-	item.name = g_strdup(name);
-	item.url = g_strdup(url);
-	g_array_append_val(ui->choices, item);
-	ui->nchoices++;
+	if (matches(ui, name) || matches(ui, value))
+		row(ui, name, value, NULL);
 }
 
 static void
-paintmatch(Surf *ui, GtkWidget *widget, const char *text)
+openmark(void *data, const char *name, const char *url)
 {
-	char *html, *before, *match, *after;
+	offer(data, url, name);
+}
+
+static void
+menutext(Surf *ui, cairo_t *cr, PangoLayout *layout, const char *text,
+    int left, int right, int y, int heading)
+{
+	PangoAttrList *attrs;
+	PangoAttribute *a;
+	GdkRGBA link;
 	const char *p;
 	size_t len;
+	int i, height;
 
-	len = ui->filter ? strlen(ui->filter) : 0;
-	if (len) {
-		for (p = text; *p; p = g_utf8_next_char(p))
-			if (!g_ascii_strncasecmp(p, ui->filter, len))
-				break;
-		if (*p) {
-			before = g_markup_escape_text(text, p - text);
-			match = g_markup_escape_text(p, len);
-			after = g_markup_escape_text(p + len, -1);
-			html = g_strdup_printf("%s<span foreground='%s'>"
-			    "%s</span>%s", before, private ? "#7fb07f" : dark ? "#91c8ff" : "#075eb5",
-			    match, after);
-			gtk_label_set_markup(GTK_LABEL(widget), html);
-			g_free(html);
-			g_free(before);
-			g_free(match);
-			g_free(after);
-			return;
+	if (!text || !*text || right - left < 12)
+		return;
+	attrs = pango_attr_list_new();
+	if (heading) {
+		a = pango_attr_weight_new(PANGO_WEIGHT_BOLD);
+		pango_attr_list_insert(attrs, a);
+	} else if (*ui->filter) {
+		gdk_rgba_parse(&link, private ? "#7fb07f" :
+		    dark ? "#91c8ff" : "#075eb5");
+		for (i = 0; ui->words[i]; i++) {
+			len = strlen(ui->words[i]);
+			if (!len)
+				continue;
+			for (p = text; *p; p = g_utf8_next_char(p)) {
+				if (g_ascii_strncasecmp(p, ui->words[i], len))
+					continue;
+				a = pango_attr_foreground_new(link.red * 65535,
+				    link.green * 65535, link.blue * 65535);
+				a->start_index = p - text;
+				a->end_index = a->start_index + len;
+				pango_attr_list_insert(attrs, a);
+			}
 		}
 	}
-	gtk_label_set_text(GTK_LABEL(widget), text);
+	pango_layout_set_attributes(layout, attrs);
+	pango_attr_list_unref(attrs);
+	pango_layout_set_text(layout, text, -1);
+	pango_layout_set_width(layout, (right - left - 10) * PANGO_SCALE);
+	pango_layout_get_pixel_size(layout, NULL, &height);
+	cairo_move_to(cr, left + 5, y + (LINE - height) / 2);
+	pango_cairo_show_layout(cr, layout);
+}
+
+static gboolean
+drawmenu(GtkWidget *widget, cairo_t *cr, void *data)
+{
+	Surf *ui = data;
+	PangoLayout *layout;
+	PangoFontDescription *font;
+	const char *bg, *edge, *ink;
+	Choice *c;
+	int i, y, w, h, x, z, head, sel;
+
+	w = gtk_widget_get_allocated_width(widget);
+	h = gtk_widget_get_allocated_height(widget);
+	layout = gtk_widget_create_pango_layout(widget, NULL);
+	font = pango_font_description_from_string("monospace 13px");
+	pango_layout_set_font_description(layout, font);
+	pango_font_description_free(font);
+	pango_layout_set_single_paragraph_mode(layout, TRUE);
+	pango_layout_set_ellipsize(layout, PANGO_ELLIPSIZE_END);
+	edge = private ? (proxied ? "#9b6fc0" : "#8a8a8a") :
+	    dark ? "#5c5c5c" : "#cccccc";
+	i = gtk_adjustment_get_value(ui->scroll);
+	for (y = 0; y < h && i < (int)ui->choices->len; i++, y += LINE) {
+		c = choice(ui, i);
+		head = !c->value;
+		sel = i == ui->selected;
+		if (private) {
+			bg = head || sel ? "#141414" :
+			    i % 2 ? "#0c0c0c" : "#101010";
+			ink = head ? "#7fb07f" : "#d0d0d0";
+		} else {
+			bg = i % 2 ? (dark ? "#161616" : "#ffffff") :
+			    (dark ? "#1d1d1d" : "#fafafa");
+			if (head)
+				bg = dark ? "#262628" : "#f7f7f6";
+			if (sel)
+				bg = dark ? "#363636" : "#ececec";
+			ink = dark ? (head ? "#e6e6e3" : "#f1f1f1") : "#191918";
+		}
+		paint(cr, bg);
+		cairo_rectangle(cr, 0, y, w, LINE);
+		cairo_fill(cr);
+		if (head || sel) {
+			paint(cr, edge);
+			cairo_rectangle(cr, 0, y, w, 1);
+			cairo_rectangle(cr, 0, y + LINE - 1, w, 1);
+			cairo_fill(cr);
+		}
+		paint(cr, ink);
+		x = w * ui->column / 100;
+		z = !c->detail ? w : c->kind == COMMANDS ? w * 80 / 100 :
+		    c->kind == TABS ? w * 46 / 100 :
+		    w * 90 / 100;
+		menutext(ui, cr, layout, c->name, 0,
+		    head || c->kind == FILES ? w : x, y, head);
+		menutext(ui, cr, layout, c->value, x, z, y, 0);
+		menutext(ui, cr, layout, c->detail, z, w, y, 0);
+	}
+	g_object_unref(layout);
+	return FALSE;
+}
+
+static int
+menulines(Surf *ui)
+{
+	return MAX(1, gtk_widget_get_allocated_height(ui->win) / (2 * LINE));
 }
 
 static void
 paintmenu(Surf *ui)
 {
-	Choice *c;
-	int i, n, visible;
+	int rows, first, n;
 
-	if (!ui->choices)
+	if (!ui->choices || ui->closing)
 		return;
-	visible = CLAMP(gtk_widget_get_allocated_height(ui->win) / 42 - 1,
-	    3, (int)G_N_ELEMENTS(ui->rows));
-	if (ui->selected < ui->first)
-		ui->first = MAX(0, ui->selected);
-	if (ui->selected >= ui->first + visible)
-		ui->first = ui->selected - visible + 1;
-	for (i = 0; i < (int)G_N_ELEMENTS(ui->rows); i++) {
-		n = i + ui->first;
-		if (i >= visible || n >= ui->nchoices) {
-			gtk_widget_hide(ui->rows[i]);
-			continue;
-		}
-		c = &g_array_index(ui->choices, Choice, n);
-		paintmatch(ui, ui->names[i], c->name);
-		paintmatch(ui, ui->urls[i], c->url);
-		gtk_widget_set_name(ui->rows[i], ui->selected == n ? "sel" :
-		    n % 2 ? "even" : "odd");
-		gtk_widget_show_all(ui->rows[i]);
-	}
-	if (ui->nchoices) {
-		gtk_widget_set_size_request(ui->menu, -1,
-		    gtk_widget_get_allocated_height(ui->win) / 2 - 20);
-		gtk_widget_show(ui->heading);
-	}
-	gtk_widget_set_visible(ui->menu, ui->nchoices > 0 &&
-	    gtk_widget_get_visible(ui->entry));
+	n = ui->choices->len;
+	rows = menulines(ui);
+	first = gtk_adjustment_get_value(ui->scroll);
+	if (ui->selected <= 0)
+		first = 0;
+	else if (ui->selected <= first || !choice(ui, ui->selected - 1)->value)
+		first = MAX(0, ui->selected - 1);
+	else if (ui->selected >= first + rows)
+		first = ui->selected - rows + 1;
+	gtk_adjustment_configure(ui->scroll, first, 0, MAX(n, rows),
+	    1, MAX(1, rows - 1), rows);
+	gtk_widget_set_size_request(ui->menu, -1, rows * LINE);
+	gtk_widget_set_visible(ui->scrollbar, n > rows);
+	gtk_widget_queue_draw(ui->list);
+	gtk_widget_set_visible(ui->menu, n && gtk_widget_get_visible(ui->entry));
 }
 
-/* Open qutebrowser's index read-only. It remains the owner of its history. */
 static void
-qhistory(Surf *ui, const char *query)
+resizemenu(GtkWidget *widget, GtkAllocation *size, void *data)
+{
+	Surf *ui = data;
+
+	if (gtk_widget_get_visible(ui->entry) &&
+	    menulines(ui) != gtk_adjustment_get_page_size(ui->scroll))
+		paintmenu(ui);
+}
+
+static gboolean
+scrollmenu(GtkWidget *widget, GdkEventScroll *event, void *data)
+{
+	Surf *ui = data;
+	double step;
+
+	step = event->direction == GDK_SCROLL_SMOOTH ? event->delta_y :
+	    event->direction == GDK_SCROLL_UP ? -1 : 1;
+	gtk_adjustment_set_value(ui->scroll,
+	    gtk_adjustment_get_value(ui->scroll) + step * 3);
+	return TRUE;
+}
+
+static void
+selectchoice(Surf *ui, int i)
+{
+	Choice *item;
+	char *text;
+	int single;
+
+	if (i < 0 || i >= (int)ui->choices->len || !choice(ui, i)->value)
+		return;
+	ui->selected = i;
+	item = choice(ui, i);
+	single = ui->choices->len == 2;
+	text = g_strconcat(ui->prefix, item->name,
+	    single && item->kind == COMMANDS ? " " : "", NULL);
+	ui->cycling = !(single && item->kind == COMMANDS);
+	gtk_entry_set_text(GTK_ENTRY(ui->entry), text);
+	gtk_editable_set_position(GTK_EDITABLE(ui->entry), -1);
+	if (ui->cycling) {
+		paintmenu(ui);
+		if (single)
+			gtk_widget_hide(ui->menu);
+	}
+	ui->cycling = 0;
+	g_free(text);
+}
+
+static gboolean
+clickmenu(GtkWidget *widget, GdkEventButton *ev, void *data)
+{
+	Surf *ui = data;
+	int i;
+
+	i = (int)gtk_adjustment_get_value(ui->scroll) + (int)ev->y / LINE;
+	if (ev->button == 1)
+		selectchoice(ui, i);
+	return TRUE;
+}
+
+static void
+stepmenu(Surf *ui, int dir, int group, int page)
+{
+	int n, i, j;
+
+	n = ui->choices->len;
+	if (!n)
+		return;
+	i = ui->selected;
+	if (group) {
+		if (i >= 0 && dir < 0)
+			while (choice(ui, i)->value)
+				i--;
+		if (i < 0)
+			i = dir > 0 ? n - 1 : 0;
+		do {
+			i = (i + dir + n) % n;
+		} while (choice(ui, i)->value);
+		i++;
+	} else if (i < 0) {
+		i = dir > 0 ? 1 : n - 1;
+	} else {
+		j = page ? MAX(1, menulines(ui) - 1) : 1;
+		while (j--) {
+			do {
+				i = (i + dir + n) % n;
+			} while (!choice(ui, i)->value);
+			if (i == n - 1 || i == 1)
+				break;
+		}
+	}
+	selectchoice(ui, i);
+}
+
+/* Read the other browser's index off the GTK thread, once per snapshot. */
+static GArray *visits;
+static int reading;
+
+static void
+readhistory(GTask *task, void *obj, void *data, GCancellable *cancel)
 {
 	sqlite3_stmt *stmt;
 	sqlite3 *db;
+	GArray *items;
+	Choice item = { 0 };
 	const char *url, *title;
-	char *path;
-	int i;
+	char *joined;
 
-	path = g_build_filename(g_get_user_data_dir(), "qutebrowser",
-	    "history.sqlite", NULL);
-	if (!g_file_test(path, G_FILE_TEST_IS_REGULAR)) {
-		g_free(path);
-		return;
-	}
-	if (sqlite3_open_v2(path, &db, SQLITE_OPEN_READONLY, NULL) != SQLITE_OK)
+	items = g_array_new(FALSE, FALSE, sizeof(Choice));
+	g_array_set_clear_func(items, freechoice);
+	if (sqlite3_open_v2(data, &db, SQLITE_OPEN_READONLY, NULL) != SQLITE_OK)
 		goto done;
-	if (sqlite3_prepare_v2(db, "SELECT url,title FROM CompletionHistory "
-	    "WHERE (url LIKE 'https://%' OR url LIKE 'http://%') AND "
-	    "(instr(lower(url),lower(?1)) OR instr(lower(title),lower(?1))) "
-	    "ORDER BY last_atime DESC LIMIT 40", -1, &stmt, NULL) != SQLITE_OK)
+	if (sqlite3_prepare_v2(db, "SELECT url,title,"
+	    "strftime('%Y-%m-%d %H:%M',last_atime,'unixepoch','localtime') "
+	    "FROM CompletionHistory ORDER BY last_atime DESC",
+	    -1, &stmt, NULL) != SQLITE_OK)
 		goto done;
-	sqlite3_bind_text(stmt, 1, query, -1, SQLITE_STATIC);
 	while (sqlite3_step(stmt) == SQLITE_ROW) {
 		url = (const char *)sqlite3_column_text(stmt, 0);
 		title = (const char *)sqlite3_column_text(stmt, 1);
 		if (!url || !title || !g_utf8_validate(url, -1, NULL) ||
 		    !g_utf8_validate(title, -1, NULL) || strpbrk(url, "\r\n"))
 			continue;
-		for (i = 0; i < ui->nchoices; i++)
-			if (!strcmp(g_array_index(ui->choices, Choice,
-			    i).url, url))
-				break;
-		if (i == ui->nchoices)
-			offer(ui, *title ? title : url, url);
+		if (!g_str_has_prefix(url, "https://") &&
+		    !g_str_has_prefix(url, "http://"))
+			continue;
+		item.name = g_strdup(url);
+		item.value = g_strdup(title);
+		joined = g_strconcat(url, "\n", title, NULL);
+		item.folded = g_utf8_casefold(joined, -1);
+		g_free(joined);
+		item.detail = g_strdup((const char *)
+		    sqlite3_column_text(stmt, 2));
+		g_array_append_val(items, item);
 	}
 	sqlite3_finalize(stmt);
 done:
 	sqlite3_close(db);
-	g_free(path);
+	g_task_return_pointer(task, items, (GDestroyNotify)g_array_unref);
+}
+
+static void
+historyready(GObject *obj, GAsyncResult *result, void *data)
+{
+	GList *p;
+	Surf *ui;
+
+	reading = 0;
+	g_clear_pointer(&visits, g_array_unref);
+	visits = g_task_propagate_pointer(G_TASK(result), NULL);
+	for (p = windows; p; p = p->next) {
+		ui = p->data;
+		if (!ui->closing && ui->selected < 0 &&
+		    gtk_widget_get_visible(ui->entry))
+			changed(GTK_ENTRY(ui->entry), ui);
+	}
+}
+
+static void
+qhistory(void)
+{
+	static struct timespec stamp;
+	struct stat st;
+	char *path;
+	GTask *task;
+
+	if (private || reading)
+		return;
+	path = g_build_filename(g_get_user_data_dir(), "qutebrowser",
+	    "history.sqlite", NULL);
+	if (stat(path, &st) < 0 || (visits && st.st_mtim.tv_sec == stamp.tv_sec
+	    && st.st_mtim.tv_nsec == stamp.tv_nsec)) {
+		g_free(path);
+		return;
+	}
+	reading = 1;
+	stamp = st.st_mtim;
+	task = g_task_new(NULL, NULL, historyready, NULL);
+	g_task_set_task_data(task, path, g_free);
+	g_task_run_in_thread(task, readhistory);
+	g_object_unref(task);
 }
 
 /* Keep the DistroTube history format and limit menu reads to the tail. */
@@ -2238,18 +2578,37 @@ history(const Tab *t)
 }
 
 static void
-recent(Surf *ui, const char *query)
+visit(Surf *ui, GHashTable *seen, const char *url, const char *title,
+    const char *stamp, const char *folded)
+{
+	int i;
+
+	for (i = 0; ui->words[i]; i++)
+		if (!strstr(folded, ui->words[i]))
+			return;
+	if (g_hash_table_contains(seen, url))
+		return;
+	row(ui, url, title, stamp);
+	g_hash_table_add(seen, choice(ui, ui->choices->len - 1)->name);
+}
+
+static void
+recent(Surf *ui)
 {
 	FILE *fp;
-	char *buf, **lines, *title, *url;
+	GHashTable *seen;
+	Choice *item;
+	char *buf, **lines, *title, *url, *folded;
 	size_t n;
-	int i, j;
+	int i;
 
 	if (private)
 		return;
-	qhistory(ui, query);
+	qhistory();
+	category(ui, HISTORY, "History");
+	seen = g_hash_table_new(g_str_hash, g_str_equal);
 	if (!(fp = fopen(historyfile, "r")))
-		return;
+		goto imported;
 	if (fseek(fp, -65536L, SEEK_END) < 0)
 		rewind(fp);
 	buf = g_malloc(65537);
@@ -2265,143 +2624,386 @@ recent(Surf *ui, const char *query)
 		if (!g_str_has_prefix(url, "https://") &&
 		    !g_str_has_prefix(url, "http://"))
 			continue;
-		if (*query && !g_str_match_string(query, url, TRUE))
-			continue;
+		folded = g_utf8_casefold(url, -1);
 		title = strchr(url, ' ');
 		if (title)
 			*title++ = '\0';
-		for (j = 0; j < ui->nchoices; j++)
-			if (!strcmp(g_array_index(ui->choices, Choice,
-			    j).url, url))
-				break;
-		if (j == ui->nchoices)
-			offer(ui, title && *title ? title : url, url);
+		lines[i][16] = '\0';
+		visit(ui, seen, url, title ? title : "", lines[i], folded);
+		g_free(folded);
 	}
 	g_strfreev(lines);
 	g_free(buf);
+imported:
+	for (i = 0; visits && i < (int)visits->len; i++) {
+		item = &g_array_index(visits, Choice, i);
+		visit(ui, seen, item->name, item->value, item->detail,
+		    item->folded);
+	}
+	g_hash_table_unref(seen);
 }
 
 static void
-tablist(Surf *ui, const char *query)
+filelist(Surf *ui, const char *arg)
 {
-	GList *p;
+	GDir *dir;
+	const char *name;
+	char *path, *base, *file, *text;
+	GList *paths = NULL, *p;
+	int uri;
+
+	uri = g_str_has_prefix(arg, "file:///");
+	if (uri)
+		path = g_filename_from_uri(arg, NULL, NULL);
+	else if (g_str_has_prefix(arg, "~/"))
+		path = g_strconcat(g_get_home_dir(), arg + 1, NULL);
+	else if (*arg == '/')
+		path = g_strdup(arg);
+	else
+		return;
+	if (!path)
+		return;
+	base = strrchr(path, '/');
+	*base++ = '\0';
+	dir = g_dir_open(*path ? path : "/", 0, NULL);
+	while (dir && (name = g_dir_read_name(dir))) {
+		if (!g_str_has_prefix(name, base) || (*name == '.' && !*base) ||
+		    !g_utf8_validate(name, -1, NULL))
+			continue;
+		file = g_strconcat(path, "/", name, NULL);
+		if (uri)
+			text = g_filename_to_uri(file, NULL, NULL);
+		else if (*arg == '~')
+			text = g_strconcat("~",
+			    file + strlen(g_get_home_dir()), NULL);
+		else
+			text = g_strdup(file);
+		g_free(file);
+		if (text)
+			paths = g_list_prepend(paths, text);
+	}
+	if (dir)
+		g_dir_close(dir);
+	g_free(path);
+	category(ui, FILES, "Filesystem");
+	paths = g_list_sort(paths, (GCompareFunc)g_strcmp0);
+	for (p = paths; p; p = p->next)
+		row(ui, p->data, "", NULL);
+	g_list_free_full(paths, g_free);
+}
+
+static void
+tablist(Surf *ui, int all)
+{
+	GList *p, *q;
+	Surf *w;
 	Tab *t;
-	char index[16];
+	char index[32], heading[24];
 	int i;
 
-	for (p = ui->pages, i = 1; p; p = p->next, i++) {
-		t = p->data;
-		g_snprintf(index, sizeof(index), "%d", i);
-		if (!*query || g_str_has_prefix(index, query) ||
-		    g_str_match_string(query, t->title, TRUE) ||
-		    g_str_match_string(query, t->url, TRUE))
-			offer(ui, index, *t->title ? t->title : t->url);
+	ui->column = 6;
+	for (q = windows; q; q = q->next) {
+		w = q->data;
+		if (w->closing || (!all && w != ui))
+			continue;
+		g_snprintf(heading, sizeof(heading), "%d", w->number);
+		category(ui, TABS, all ? heading : "Tabs");
+		for (p = w->pages, i = 1; p; p = p->next, i++) {
+			t = p->data;
+			if (all)
+				g_snprintf(index, sizeof(index), "%d/%d",
+				    w->number, i);
+			else
+				g_snprintf(index, sizeof(index), "%d", i);
+			if (matches(ui, index) || matches(ui, t->title) ||
+			    matches(ui, t->url))
+				row(ui, index, t->url, t->title);
+		}
+	}
+	if (!all) {
+		category(ui, SPECIAL, "Special");
+		offer(ui, "last", "Focus the last-focused tab");
+		offer(ui, "stack-next", "Go forward through focused tabs");
+		offer(ui, "stack-prev", "Go back through focused tabs");
 	}
 }
 
+typedef struct {
+	const char *name;
+	GString *keys;
+} Shortcuts;
+
 static void
-suggest(Surf *ui, const char *text)
+shortcut(void *data, const char *key, const char *cmd, int ctrl)
+{
+	Shortcuts *list = data;
+	size_t len;
+
+	if (*cmd == ':')
+		cmd++;
+	len = strlen(list->name);
+	if (strncmp(list->name, cmd, len) || (cmd[len] && cmd[len] != ' '))
+		return;
+	if (list->keys->len)
+		g_string_append(list->keys, ", ");
+	if (ctrl)
+		g_string_append_printf(list->keys, "<Ctrl-%s%s>",
+		    g_ascii_isupper(*key) ? "Shift-" : "", key);
+	else
+		g_string_append(list->keys, key);
+}
+
+static void
+suggest(Surf *ui)
 {
 	static const Key verbs[] = {
+		{ "back", "Go back in the current tab" },
+		{ "bookmark-add", "Bookmark this page" },
+		{ "bookmark-list", "Show quickmarks and bookmarks" },
+		{ "bookmark-load", "Open a bookmark" },
+		{ "bottom", "Scroll to the bottom" },
+		{ "close", "Close this window" },
+		{ "darkmode", "Toggle forced dark mode on webpages" },
+		{ "devtools", "Open developer tools" },
+		{ "download", "Download the current URL" },
+		{ "ext add", "Register an unpacked extension" },
+		{ "ext disable", "Disable an extension at next launch" },
+		{ "ext enable", "Enable an extension at next launch" },
+		{ "ext list", "List extensions" },
+		{ "ext remove", "Forget an extension" },
+		{ "feeds", "Open feeds from this page" },
+		{ "forward", "Go forward in the current tab" },
+		{ "hint", "Follow a hint" },
+		{ "history", "Browse history" },
+		{ "home", "Open the default page" },
+		{ "i2p", "Open an I2P window" },
+		{ "images", "Toggle images on this site" },
+		{ "incog", "Open a private window" },
+		{ "insert", "Enter insert mode" },
+		{ "inspector", "Open developer tools" },
+		{ "js", "Toggle JavaScript for this site" },
+		{ "json", "Format JSON" },
+		{ "mpv", "Play the page in mpv" },
+		{ "navigate", "Navigate up, backwards or forwards" },
 		{ "open", "Open a URL or search" },
+		{ "pass", "Fill from the password store" },
+		{ "paste", "Open the clipboard" },
+		{ "pin", "Run the pin userscript" },
+		{ "pp", "Run the Proton Pass helper" },
+		{ "print", "Print the current page" },
+		{ "q", "Close this window" },
+		{ "quickmark-del", "Remove a Surf quickmark" },
 		{ "quickmark-load", "Open a quickmark" },
 		{ "quickmark-save", "Save this page as a quickmark" },
-		{ "quickmark-del", "Remove a Surf quickmark" },
-		{ "bookmark-load", "Open a bookmark" },
-		{ "bookmark-add", "Bookmark this page" },
-		{ "history", "Browse history" },
-		{ "tab-focus", "Switch tabs" },
-		{ "tab-move", "Move a tab" },
-		{ "window", "Open a new window" },
-		{ "incog", "Open a private window" },
-		{ "tor", "Open a Tor window" },
-		{ "i2p", "Open an I2P window" },
-		{ "js", "Toggle JavaScript for this site" },
-		{ "theme", "Toggle the interface between light and dark" },
-		{ "darkmode", "Toggle forced dark mode on webpages" },
-		{ "images", "Toggle images on this site" },
+		{ "quit", "Close this window" },
 		{ "readability", "Toggle reader mode" },
-		{ "mpv", "Play the page in mpv" },
-		{ "feeds", "Open feeds from this page" },
-		{ "rss", "Open RSS" },
-		{ "zotero", "Send this page to Zotero" },
-		{ "json", "Format JSON" },
-		{ "ext list", "List extensions" },
-		{ "ext add", "Register an unpacked extension" },
-		{ "ext enable", "Enable an extension at next launch" },
-		{ "ext disable", "Disable an extension at next launch" },
-		{ "ext remove", "Forget an extension" },
-		{ "session-save", "Save this session" },
-		{ "session-load", "Open saved tabs" },
+		{ "reload", "Reload the current page" },
 		{ "restart", "Restart Surf and restore tabs" },
-		{ "quit", "Close this window" }
+		{ "rss", "Open RSS" },
+		{ "search", "Search the current page" },
+		{ "search-next", "Find the next match" },
+		{ "search-prev", "Find the previous match" },
+		{ "session-load", "Open saved tabs" },
+		{ "session-save", "Save this session" },
+		{ "status-toggle", "Toggle the status bar" },
+		{ "stop", "Stop loading the page" },
+		{ "style", "Apply a page stylesheet" },
+		{ "style-toggle", "Toggle page styles" },
+		{ "tab-clone", "Clone the current tab" },
+		{ "tab-close", "Close the current tab" },
+		{ "tab-focus", "Focus a tab in this window" },
+		{ "tab-give", "Move the current URL to another window" },
+		{ "tab-move", "Move a tab" },
+		{ "tab-mute", "Mute or unmute the current tab" },
+		{ "tab-next", "Focus the next tab" },
+		{ "tab-only", "Close other unpinned tabs" },
+		{ "tab-pin", "Pin or unpin the current tab" },
+		{ "tab-prev", "Focus the previous tab" },
+		{ "tab-select", "Select a tab across windows" },
+		{ "tabnew", "Open a new tab" },
+		{ "tabs-toggle", "Toggle the tab bar" },
+		{ "theme", "Toggle the interface between light and dark" },
+		{ "top", "Scroll to the top" },
+		{ "tor", "Open a Tor window" },
+		{ "undo", "Reopen a closed tab" },
+		{ "view-source", "Show the page source" },
+		{ "w", "Save the session" },
+		{ "window", "Open a new window" },
+		{ "wq", "Save and close this window" },
+		{ "yank", "Copy the current URL" },
+		{ "zoom", "Set the zoom level" },
+		{ "zoom-in", "Increase zoom" },
+		{ "zoom-out", "Decrease zoom" },
+		{ "zotero", "Send this page to Zotero" },
 	};
 	size_t i;
 
-	ui->prefix = ":";
-	ui->quick = 1;
-	gtk_label_set_text(GTK_LABEL(ui->heading), "Commands");
-	for (i = 0; i < G_N_ELEMENTS(verbs); i++)
-		if (g_str_has_prefix(verbs[i].key, text))
-			offer(ui, verbs[i].key, verbs[i].cmd);
+	ui->column = 20;
+	category(ui, COMMANDS, "Commands");
+	for (i = 0; i < G_N_ELEMENTS(verbs); i++) {
+		Shortcuts list;
+
+		list.name = verbs[i].key;
+		list.keys = g_string_new(NULL);
+		keylist(shortcut, &list);
+		if (matches(ui, list.name) || matches(ui, verbs[i].cmd) ||
+		    matches(ui, list.keys->str))
+			row(ui, list.name, verbs[i].cmd, list.keys->str);
+		g_string_free(list.keys, TRUE);
+	}
+}
+
+/* Consume only complete switches, leaving the typed command intact. */
+enum { HERE, NEWTAB, BACKGROUND, NEWWINDOW, INCOGNITO };
+
+static const char *
+openargs(const char *s, int *where, int *related)
+{
+	size_t n;
+
+	*where = HERE;
+	*related = 0;
+	while (*s == '-') {
+		n = strcspn(s, " ");
+#define FLAG(a,b) ((n == strlen(a) && !strncmp(s, a, n)) || \
+    (n == strlen(b) && !strncmp(s, b, n)))
+		if (FLAG("-t", "--tab"))
+			*where = NEWTAB;
+		else if (FLAG("-b", "--bg"))
+			*where = BACKGROUND;
+		else if (FLAG("-w", "--window"))
+			*where = NEWWINDOW;
+		else if (FLAG("-p", "--private"))
+			*where = INCOGNITO;
+		else if (FLAG("-r", "--related"))
+			*related = 1;
+		else if (n == 2 && s[1] == '-')
+			return s + n + strspn(s + n, " ");
+		else
+			break;
+#undef FLAG
+		s += n + strspn(s + n, " ");
+	}
+	return s;
+}
+
+static void
+openurl(Surf *ui, const char *text, int where, int related)
+{
+	Tab *old, *added;
+	char *mark;
+	int pos;
+
+	if (where == INCOGNITO) {
+		openwindow(ui, "incog", text);
+		return;
+	}
+	if (where == NEWWINDOW) {
+		if (private) {
+			message(ui, "Unavailable in private windows");
+			return;
+		}
+		ui = window(0);
+		where = NEWTAB;
+	}
+	old = ui->cur;
+	if (old && old->pinned && !where)
+		where = NEWTAB;
+	mark = private || !*text || strstr(text, "://") ? NULL : markget(text);
+	load(ui, mark ? mark : text, where);
+	g_free(mark);
+	if (old && related && where) {
+		pos = g_list_index(ui->pages, old) + 1;
+		added = g_list_last(ui->pages)->data;
+		movetab(ui, added, pos);
+	}
 }
 
 static void
 changed(GtkEntry *e, void *data)
 {
 	Surf *ui = data;
-	const char *s, *arg;
+	const char *s, *arg, *space;
+	char *lower, *verb;
+	int where, related, open, quick, book;
 
-	if (ui->cycling)
+	if (ui->cycling || ui->closing)
 		return;
 	g_array_set_size(ui->choices, 0);
-	g_clear_pointer(&ui->filter, g_free);
-	ui->first = 0;
-	ui->nchoices = 0;
+	g_free(ui->filter);
+	g_free(ui->prefix);
+	g_strfreev(ui->words);
+	ui->column = 40;
 	ui->selected = -1;
 	s = gtk_entry_get_text(e);
-	ui->quick = g_str_has_prefix(s, ":quickmark-load ") ||
-	    g_str_has_prefix(s, ":quickmark-del ");
-	gtk_label_set_text(GTK_LABEL(ui->heading), ui->quick ? "Quickmarks" :
-	    g_str_has_prefix(s, ":tab-") ? "Tabs" :
-	    g_str_has_prefix(s, ":bookmark-") ? "Bookmarks" :
-	    g_str_has_prefix(s, ":history") ? "History" : "Open");
-	if (g_str_has_prefix(s, ":tab-select ") ||
-	    g_str_has_prefix(s, ":tab-focus ")) {
-		ui->quick = 1;
-		ui->prefix = ":tab-focus ";
-		tablist(ui, strchr(s, ' ') + 1);
-	} else if (g_str_has_prefix(s, ":history ")) {
-		ui->prefix = ":open ";
-		recent(ui, strchr(s, ' ') + 1);
-	} else if (ui->quick || g_str_has_prefix(s, ":open ") ||
-	    g_str_has_prefix(s, ":bookmark-load ")) {
-		arg = strchr(s, ' ') + 1;
-		if (g_str_has_prefix(arg, "-t ") || g_str_has_prefix(arg, "-b "))
-			arg += 3;
+	space = strchr(s, ' ');
+	verb = g_strndup(s, space ? (size_t)(space - s) : strlen(s));
+	arg = space ? space + 1 : s + (*s != '\0');
+	open = space && (!strcmp(verb, ":open") || !strcmp(verb, ":o") ||
+	    !strcmp(verb, ":tabnew") || !strcmp(verb, ":window"));
+	quick = space && (!strcmp(verb, ":quickmark-load") ||
+	    !strcmp(verb, ":quickmark-del") || !strcmp(verb, ":go"));
+	book = space && !strcmp(verb, ":bookmark-load");
+	if (open || quick || book)
+		arg = openargs(arg + strspn(arg, " "), &where, &related);
+	if (space && !strcmp(verb, ":ext"))
+		arg = s + 1;
+	if (arg > s && !*arg && arg[-1] != ' ' && (open || quick || book))
+		ui->prefix = g_strconcat(s, " ", NULL);
+	else
 		ui->prefix = g_strndup(s, arg - s);
-		if (!private && (ui->quick || g_str_has_prefix(s, ":open ")))
-			marklist(arg, offer, ui);
-		if (!private && !ui->quick)
-			bookmarklist(arg, offer, ui);
-		if (g_str_has_prefix(s, ":open "))
-			recent(ui, arg);
+	ui->filter = g_strdup(arg);
+	lower = g_utf8_casefold(arg, -1);
+	ui->words = g_strsplit_set(lower, " \t", -1);
+	g_free(lower);
+
+	if (open) {
+		category(ui, ENGINES, "Search engines");
+		enginelist(offer, ui);
+		if (!private) {
+			category(ui, MARKS, "Quickmarks");
+			marklist(NULL, openmark, ui);
+			category(ui, BOOKS, "Bookmarks");
+			bookmarklist(NULL, offer, ui);
+			recent(ui);
+			filelist(ui, arg);
+		}
+	} else if (space && (!strcmp(verb, ":tab-focus") ||
+	    !strcmp(verb, ":tab-select"))) {
+		tablist(ui, !strcmp(verb, ":tab-select"));
+	} else if (space && !strcmp(verb, ":tab-give")) {
+		GList *p;
+		char number[24];
+
+		ui->column = 6;
+		category(ui, SPECIAL, "Windows");
+		for (p = windows; p; p = p->next) {
+			Surf *w = p->data;
+
+			if (w == ui || w->closing || !w->cur)
+				continue;
+			g_snprintf(number, sizeof(number), "%d", w->number);
+			offer(ui, number, w->cur->title);
+		}
+	} else if (!private && (quick || book)) {
+		ui->column = 30;
+		if (quick) {
+			category(ui, MARKS, "Quickmarks");
+			marklist(NULL, offer, ui);
+		} else {
+			category(ui, BOOKS, "Bookmarks");
+			bookmarklist(NULL, offer, ui);
+		}
+	} else if (space && !strcmp(verb, ":history")) {
 		g_free(ui->prefix);
-	} else if (*s == ':' && (!strchr(s, ' ') ||
-	    g_str_has_prefix(s, ":ext "))) {
-		suggest(ui, s + 1);
+		ui->prefix = g_strdup(":open ");
+		recent(ui);
+	} else if (*s == ':' && (!space || !strcmp(verb, ":ext"))) {
+		suggest(ui);
 	} else if ((*s == '/' || *s == '?') && ui->cur) {
 		find(ui, s + 1, *s == '/', 0);
 	}
-	arg = strchr(s, ' ');
-	if (!arg && *s == ':')
-		ui->filter = g_strdup(s + 1);
-	if (arg) {
-		arg++;
-		if (g_str_has_prefix(arg, "-t ") || g_str_has_prefix(arg, "-b "))
-			arg += 3;
-		ui->filter = g_strdup(arg);
-	}
+	g_free(verb);
 	paintmenu(ui);
 }
 
@@ -2445,6 +3047,23 @@ entryfocus(void *data)
 	return G_SOURCE_REMOVE;
 }
 
+/* Chromium can reclaim focus when a command opens a foreground tab. */
+static void
+gotfocus(cef_focus_handler_t *self, cef_browser_t *browser)
+{
+	Surf *ui;
+	Tab *t;
+
+	t = lookup(browser);
+	DROP(browser);
+	if (!t || t->closing)
+		return;
+	ui = t->owner;
+	if (ui == active && t == ui->cur && gtk_widget_get_visible(ui->entry))
+		g_idle_add_full(G_PRIORITY_DEFAULT_IDLE, entryfocus,
+		    g_rc_box_acquire(ui), g_rc_box_release);
+}
+
 static char *cmdfile;
 static GQueue commands = G_QUEUE_INIT;
 
@@ -2455,7 +3074,8 @@ remember(const char *s)
 
 	if (private || g_str_has_prefix(s, ":tor") ||
 	    g_str_has_prefix(s, ":i2p") || g_str_has_prefix(s, ":incog") ||
-	    g_str_has_prefix(s, ":open -p") || g_str_has_prefix(s, ":o -p"))
+	    g_str_has_prefix(s, ":open -p") || g_str_has_prefix(s, ":o -p") ||
+	    strstr(s, " --private") || strstr(s, " -p "))
 		return;
 	if (!s[0] || !s[1] || !strchr(":/?", *s) ||
 	    strpbrk(s, "\r\n") || !g_strcmp0(commands.tail ?
@@ -2548,7 +3168,10 @@ linekey(Surf *ui, GdkEventKey *ev)
 	pos = gtk_editable_get_position(edit);
 	end = gtk_entry_get_text_length(GTK_ENTRY(ui->entry));
 	start = *s && strchr(":/?", *s) ? 1 : 0;
-	if (ctrl && (key == GDK_KEY_p || key == GDK_KEY_n)) {
+	if (ctrl && key == GDK_KEY_question) {
+		if (pos < end)
+			gtk_editable_delete_text(edit, pos, pos + 1);
+	} else if (ctrl && (key == GDK_KEY_p || key == GDK_KEY_n)) {
 		recall(ui, key == GDK_KEY_p);
 	} else if (ctrl && (key == GDK_KEY_a || key == GDK_KEY_e)) {
 		gtk_editable_set_position(edit, key == GDK_KEY_a ? start : end);
@@ -2597,6 +3220,75 @@ linekey(Surf *ui, GdkEventKey *ev)
 }
 
 static void
+promptstatus(Surf *ui, int percent)
+{
+	char pos[16], *text;
+
+	if (percent <= 0)
+		g_strlcpy(pos, "top", sizeof(pos));
+	else if (percent >= 100)
+		g_strlcpy(pos, "bot", sizeof(pos));
+	else
+		g_snprintf(pos, sizeof(pos), "%d%%", percent);
+	text = g_strdup_printf("%s [%s] [%d/%d]", ui->cur->url, pos,
+	    g_list_index(ui->pages, ui->cur) + 1, g_list_length(ui->pages));
+	gtk_label_set_text(GTK_LABEL(ui->context), text);
+	g_free(text);
+}
+
+static void
+readposition(Tab *t)
+{
+	cef_string_t method;
+
+	if (!t->registration)
+		t->registration = t->host->add_dev_tools_message_observer(
+		    t->host, &observer);
+	method = utf16("Page.getLayoutMetrics");
+	t->metrics = t->host->execute_dev_tools_method(t->host, 0,
+	    &method, NULL);
+	cef_string_clear(&method);
+}
+
+static double
+dimension(cef_dictionary_value_t *dict, const char *field)
+{
+	cef_string_t key;
+	double n;
+
+	key = utf16(field);
+	n = dict->get_type(dict, &key) == VTYPE_INT ?
+	    dict->get_int(dict, &key) : dict->get_double(dict, &key);
+	cef_string_clear(&key);
+	return n;
+}
+
+static void
+positionresult(Surf *ui, cef_dictionary_value_t *root)
+{
+	cef_dictionary_value_t *view, *page;
+	cef_string_t key;
+	double height, y;
+
+	key = utf16("cssLayoutViewport");
+	view = root->get_dictionary(root, &key);
+	cef_string_clear(&key);
+	key = utf16("cssContentSize");
+	page = root->get_dictionary(root, &key);
+	cef_string_clear(&key);
+	if (view && page) {
+		height = dimension(page, "height") -
+		    dimension(view, "clientHeight");
+		y = dimension(view, "pageY");
+		promptstatus(ui, height > 0 ? round(100 * y / height) : 0);
+	}
+	if (view)
+		DROP(view);
+	if (page)
+		DROP(page);
+}
+
+static void
 prompt(Surf *ui, const char *text)
 {
 	char *line;
@@ -2618,7 +3310,53 @@ prompt(Surf *ui, const char *text)
 	} else {
 		line = g_strdup(text);
 	}
-	gtk_entry_set_text(GTK_ENTRY(ui->entry), line);
+	promptstatus(ui, 0);
+	readposition(ui->cur);
+	gtk_label_set_max_width_chars(GTK_LABEL(ui->context),
+	    MAX(8, gtk_widget_get_allocated_width(ui->win) / 16));
+	if (!strcmp(line, gtk_entry_get_text(GTK_ENTRY(ui->entry))))
+		changed(GTK_ENTRY(ui->entry), ui);
+	else
+		gtk_entry_set_text(GTK_ENTRY(ui->entry), line);
+	gtk_editable_set_position(GTK_EDITABLE(ui->entry), -1);
+	g_free(line);
+}
+
+static void
+deletechoice(Surf *ui)
+{
+	Choice *item;
+	Tab *t;
+	char *line;
+	const char *key;
+	int ok = 0;
+
+	if (ui->selected < 0)
+		return;
+	item = choice(ui, ui->selected);
+	if (item->kind == TABS) {
+		t = tabmatch(ui, item->name);
+		if (t && t->owner->pages->next)
+			closetab(t);
+		else if (t && t->owner != ui)
+			closeone(t->owner);
+		ok = 1;
+	} else if (item->kind == MARKS) {
+		key = ui->column == 40 ? item->value : item->name;
+		ok = markset(key, NULL);
+	} else if (item->kind == BOOKS) {
+		ok = unbookmark(item->name);
+	}
+	if (!ok) {
+		gtk_label_set_text(GTK_LABEL(ui->context),
+		    "This completion is read-only");
+		return;
+	}
+	line = g_strconcat(ui->prefix, ui->filter, NULL);
+	if (!strcmp(gtk_entry_get_text(GTK_ENTRY(ui->entry)), line))
+		changed(GTK_ENTRY(ui->entry), ui);
+	else
+		gtk_entry_set_text(GTK_ENTRY(ui->entry), line);
 	gtk_editable_set_position(GTK_EDITABLE(ui->entry), -1);
 	g_free(line);
 }
@@ -2628,23 +3366,38 @@ editkey(GtkWidget *widget, GdkEventKey *event, void *data)
 {
 	Surf *ui = data;
 	char *s;
-	int dir, key;
+	int dir, key, rapid;
 
 	if (!gtk_widget_get_visible(ui->entry))
 		return FALSE;
 	if (linekey(ui, event))
 		return TRUE;
 	key = event->keyval;
+	if (key == GDK_KEY_BackSpace &&
+	    strlen(gtk_entry_get_text(GTK_ENTRY(ui->entry))) <= 1)
+		key = GDK_KEY_Escape;
+	if (((event->state & GDK_CONTROL_MASK) && key == GDK_KEY_d) ||
+	    ((event->state & GDK_SHIFT_MASK) && key == GDK_KEY_Delete)) {
+		deletechoice(ui);
+		return TRUE;
+	}
 	if (event->state & GDK_CONTROL_MASK) {
 		if ((key == GDK_KEY_c || key == GDK_KEY_C) &&
 		    ui->selected >= 0) {
-			Choice *item;
+			GtkEditable *edit;
+			char *selection = NULL;
+			int start, end;
 
-			item = &g_array_index(ui->choices, Choice,
-			    ui->selected);
+			edit = GTK_EDITABLE(ui->entry);
+			if (gtk_editable_get_selection_bounds(edit,
+			    &start, &end))
+				selection = gtk_editable_get_chars(edit,
+				    start, end);
 			gtk_clipboard_set_text(gtk_clipboard_get(key == GDK_KEY_C ?
 			    GDK_SELECTION_PRIMARY : GDK_SELECTION_CLIPBOARD),
-			    item->url, -1);
+			    selection ? selection :
+			    choice(ui, ui->selected)->name, -1);
+			g_free(selection);
 			return TRUE;
 		}
 		if (key == GDK_KEY_bracketleft)
@@ -2654,40 +3407,49 @@ editkey(GtkWidget *widget, GdkEventKey *event, void *data)
 		else if (key == GDK_KEY_i)
 			key = GDK_KEY_Tab;
 	}
-	if (!ui->nchoices && (key == GDK_KEY_Up || key == GDK_KEY_Down)) {
+	if ((key == GDK_KEY_Up || key == GDK_KEY_Down) &&
+	    (!ui->choices->len || ui->cursor ||
+	    !strcmp(gtk_entry_get_text(GTK_ENTRY(ui->entry)), ":"))) {
 		recall(ui, key == GDK_KEY_Up);
 		return TRUE;
 	}
 	if (key == GDK_KEY_Page_Down || key == GDK_KEY_Page_Up ||
 	    key == GDK_KEY_Tab || key == GDK_KEY_ISO_Left_Tab ||
 	    key == GDK_KEY_Up || key == GDK_KEY_Down) {
-		if (!ui->nchoices)
-			return TRUE;
-		dir = key == GDK_KEY_Tab || key == GDK_KEY_Down ? 1 : -1;
-		if (key == GDK_KEY_Page_Down || key == GDK_KEY_Page_Up)
-			dir = (key == GDK_KEY_Page_Down ? 1 : -1) *
-			    MIN(ui->nchoices, (int)G_N_ELEMENTS(ui->rows));
-		if (ui->selected < 0 && dir < 0)
-			ui->selected = 0;
-		ui->selected = (ui->selected + dir + ui->nchoices) %
-		    ui->nchoices;
-		paintmenu(ui);
-		ui->cycling = 1;
-		gtk_entry_set_text(GTK_ENTRY(ui->entry),
-		    g_array_index(ui->choices, Choice, ui->selected).text);
-		gtk_editable_set_position(GTK_EDITABLE(ui->entry), -1);
-		ui->cycling = 0;
+		dir = key == GDK_KEY_Tab || key == GDK_KEY_Down ||
+		    key == GDK_KEY_Page_Down ? 1 : -1;
+		if (key == GDK_KEY_Tab && (event->state & GDK_SHIFT_MASK))
+			dir = -1;
+		stepmenu(ui, dir, (event->state & GDK_CONTROL_MASK) &&
+		    (key == GDK_KEY_Tab || key == GDK_KEY_ISO_Left_Tab),
+		    key == GDK_KEY_Page_Down || key == GDK_KEY_Page_Up);
 		return TRUE;
 	}
 	if (key != GDK_KEY_Escape && key != GDK_KEY_Return &&
 	    key != GDK_KEY_KP_Enter)
 		return FALSE;
+	rapid = (event->state & GDK_CONTROL_MASK) &&
+	    (key == GDK_KEY_Return || key == GDK_KEY_KP_Enter);
 	s = g_strdup(gtk_entry_get_text(GTK_ENTRY(ui->entry)));
 	if (key != GDK_KEY_Escape)
 		remember(s);
+	if (rapid && *s == ':') {
+		command(ui, s + 1);
+		if (!ui->closing && ui->cur && ui == active) {
+			ui->cur->host->set_focus(ui->cur->host, 0);
+			promptstatus(ui, 0);
+			readposition(ui->cur);
+			g_idle_add_full(G_PRIORITY_DEFAULT_IDLE, entryfocus,
+			    g_rc_box_acquire(ui), g_rc_box_release);
+		}
+		g_free(s);
+		return TRUE;
+	}
 	gtk_widget_hide(ui->bar);
 	gtk_widget_hide(ui->entry);
 	gtk_widget_hide(ui->menu);
+	g_array_set_size(ui->choices, 0);
+	ui->selected = -1;
 	focus(ui);
 	refresh(ui);
 	if (key == GDK_KEY_Escape) {
@@ -2846,6 +3608,9 @@ finish(Surf *ui)
 	if (active == ui)
 		active = windows ? windows->data : NULL;
 	enddrag(ui);
+	endkeys(ui);
+	if (ui->keyhint)
+		gtk_widget_destroy(ui->keyhint);
 	if (ui->timeout)
 		g_source_remove(ui->timeout);
 	if (ui->installed)
@@ -2853,6 +3618,9 @@ finish(Surf *ui)
 	gdk_window_remove_filter(gtk_widget_get_window(ui->win), property, ui);
 	gtk_widget_destroy(ui->win);
 	g_array_unref(ui->choices);
+	g_list_free(ui->trail);
+	g_strfreev(ui->words);
+	g_free(ui->prefix);
 	g_free(ui->filter);
 	g_free(ui->draft);
 	g_free(ui->killbuf);
@@ -3031,7 +3799,7 @@ pasted(GtkClipboard *cb, const char *text, void *data)
 	Surf *ui = paste->owner;
 
 	if (text && !ui->closing && ui->cur)
-		load(ui, text, paste->tab);
+		openurl(ui, text, paste->tab, 0);
 	g_rc_box_release(ui);
 	g_free(paste);
 }
@@ -3272,6 +4040,127 @@ fillform(Surf *ui, int proton, int otp)
 	g_object_unref(proc);
 }
 
+/* The navigation visitor runs on the browser UI thread. */
+typedef struct {
+	cef_navigation_entry_visitor_t visitor;
+	int refs;
+	int forward;
+	int current;
+	int where;
+	Surf *owner;
+	char *url;
+} Navigation;
+
+static void
+navretain(cef_base_ref_counted_t *base)
+{
+	((Navigation *)base)->refs++;
+}
+
+static int
+navrelease(cef_base_ref_counted_t *base)
+{
+	Navigation *nav = (Navigation *)base;
+
+	if (--nav->refs)
+		return 0;
+	g_rc_box_release(nav->owner);
+	g_free(nav->url);
+	g_free(nav);
+	return 1;
+}
+
+static int
+navvisit(cef_navigation_entry_visitor_t *self, cef_navigation_entry_t *entry,
+    int current, int index, int total)
+{
+	Navigation *nav = (Navigation *)self;
+	cef_string_userfree_t value;
+	int done;
+
+	done = nav->forward ? nav->current : current;
+	nav->current = current;
+	if (!current && (!nav->forward || done)) {
+		value = entry->get_url(entry);
+		g_free(nav->url);
+		nav->url = utf8(value);
+		cef_string_userfree_free(value);
+	}
+	DROP(entry);
+	if (done && nav->url && !nav->owner->closing)
+		openurl(nav->owner, nav->url, nav->where, 0);
+	return !done;
+}
+
+static void
+navopen(Surf *ui, int forward, int where)
+{
+	Navigation *nav;
+	cef_browser_host_t *host;
+
+	nav = g_new0(Navigation, 1);
+	nav->owner = g_rc_box_acquire(ui);
+	nav->forward = forward;
+	nav->where = where;
+	nav->visitor.base = (cef_base_ref_counted_t)
+	    BASE(cef_navigation_entry_visitor_t);
+	nav->visitor.base.add_ref = navretain;
+	nav->visitor.base.release = navrelease;
+	nav->visitor.visit = navvisit;
+	nav->refs = 1;
+	host = ui->cur->host;
+	host->get_navigation_entries(host, &nav->visitor, 0);
+}
+
+/* Only render a list in the blank tab created for this command. */
+static void
+listlink(void *data, const char *name, const char *url)
+{
+	GString *html = data;
+	char *label, *link;
+
+	if (!g_str_has_prefix(url, "https://") &&
+	    !g_str_has_prefix(url, "http://") &&
+	    !g_str_has_prefix(url, "file://"))
+		return;
+	label = g_markup_escape_text(name, -1);
+	link = g_markup_escape_text(url, -1);
+	g_string_append_printf(html,
+	    "<tr><td>%s</td><td><a href=\"%s\">%s</a></td></tr>",
+	    label, link, link);
+	g_free(link);
+	g_free(label);
+}
+
+static void
+booklink(void *data, const char *url, const char *name)
+{
+	listlink(data, name, url);
+}
+
+static void
+showmarks(cef_frame_t *frame, int jump)
+{
+	GString *html;
+	char *encoded, *js;
+
+	html = g_string_new("<h2>Quickmarks</h2><table>");
+	marklist(NULL, listlink, html);
+	g_string_append(html, "</table><h2 id='books'>Bookmarks</h2><table>");
+	bookmarklist(NULL, booklink, html);
+	g_string_append(html, "</table>");
+	encoded = g_uri_escape_string(html->str, NULL, FALSE);
+	g_string_free(html, TRUE);
+	js = g_strdup_printf("document.title='Bookmarks';"
+	    "document.documentElement.style.colorScheme='light dark';"
+	    "document.body.innerHTML=decodeURIComponent('%s');%s",
+	    encoded, jump ?
+	    "document.getElementById('books').scrollIntoView()" : "");
+	runjs(frame, js);
+	g_free(encoded);
+	g_free(js);
+}
+
 void
 command(Surf *ui, const char *text)
 {
@@ -3295,7 +4184,8 @@ command(Surf *ui, const char *text)
 	char *cmd, *s, *end;
 	double zoom;
 	size_t i;
-	int tab, bg, primary;
+	int where, related, primary;
+	const char *target;
 
 	if (quitting || ui->closing || !ui->cur || ui->cur->closing || !*text)
 		return;
@@ -3313,35 +4203,35 @@ command(Surf *ui, const char *text)
 	cmd = g_strndup(text, strcspn(text, " "));
 	arg = text + strlen(cmd);
 	arg += strspn(arg, " ");
-	tab = !strcmp(arg, "-t") || g_str_has_prefix(arg, "-t ");
-	bg = !strcmp(arg, "-b") || g_str_has_prefix(arg, "-b ");
+	target = openargs(arg, &where, &related);
 #define IS(x) (!strcmp(cmd, x))
 	if (IS("incog") || IS("tor") || IS("i2p")) {
 		openwindow(ui, cmd, arg);
-	} else if ((IS("open") || IS("o")) &&
-	    (!strcmp(arg, "-p") || g_str_has_prefix(arg, "-p "))) {
-		openwindow(ui, "incog", arg + 2);
 	} else if (private && (g_str_has_prefix(cmd, "quickmark-") ||
 	    g_str_has_prefix(cmd, "bookmark-") || IS("history") ||
 	    IS("go") || IS("ext") || IS("extensions") || IS("w") ||
 	    IS("session-save") || IS("session-load") || IS("restart") ||
-	    IS("window") || IS("theme"))) {
+	    IS("window") || IS("theme") || IS("tab-give"))) {
 		message(ui, "Unavailable in private windows");
 	} else if (proxied && (IS("mpv") || IS("zotero") || IS("rss") ||
 	    IS("hint-image") || IS("hint-download") || IS("hint-zotero"))) {
 		message(ui, "External network actions are off in proxy windows");
-	} else if (IS("window")) {
-		load(window(0), arg, 1);
-	} else if (IS("open") || IS("o") || IS("tabnew") || IS("bookmark-load")) {
-		if (tab || bg)
-			arg += 2 + strspn(arg + 2, " ");
-		load(ui, arg, bg ? 2 : tab || IS("tabnew"));
-	} else if (IS("history") || IS("bookmark-list")) {
-		prompt(ui, IS("history") ? ":history " : ":bookmark-load ");
+	} else if (IS("window") || IS("open") || IS("o") || IS("tabnew") ||
+	    IS("bookmark-load")) {
+		if (IS("window"))
+			where = NEWWINDOW;
+		else if (IS("tabnew"))
+			where = NEWTAB;
+		openurl(ui, target, where, related);
+	} else if (IS("history")) {
+		newtab(ui, "chrome://history/", 0);
+	} else if (IS("bookmark-list")) {
+		newtab(ui, "about:blank", 0);
+		ui->cur->marks = !strcmp(arg, "--jump") ? 2 : 1;
 	} else if (IS("quickmark-load") || IS("go")) {
-		s = markget(tab && arg[2] ? arg + 3 : arg);
+		s = markget(target);
 		if (s)
-			load(ui, s, tab);
+			openurl(ui, s, where, related);
 		else
 			message(ui, "Quickmark not found");
 		g_free(s);
@@ -3358,6 +4248,8 @@ command(Surf *ui, const char *text)
 		s = extcmd(arg);
 		message(ui, s);
 		g_free(s);
+	} else if (where && (IS("back") || IS("forward"))) {
+		navopen(ui, IS("forward"), where);
 	} else if (IS("back")) {
 		b->go_back(b);
 	} else if (IS("forward")) {
@@ -3378,7 +4270,43 @@ command(Surf *ui, const char *text)
 		b->stop_load(b);
 	} else if (IS("tab-next") || IS("tab-prev")) {
 		tabpos(ui, IS("tab-next") ? "+" : "-", 0);
-	} else if (IS("tab-focus") || IS("tab-select") || IS("tab-move")) {
+	} else if (IS("tab-give")) {
+		Surf *dest = NULL;
+		GList *p;
+		gint64 number;
+
+		if (*arg) {
+			number = g_ascii_strtoll(arg, &end, 10);
+			for (p = windows; !*end && p; p = p->next) {
+				Surf *w = p->data;
+
+				if (w->number == number && !w->closing)
+					dest = w;
+			}
+		} else if (ui->pages->next) {
+			dest = window(0);
+		}
+		if (dest && dest != ui) {
+			newtab(dest, ui->cur->url, 0);
+			gtk_window_present(GTK_WINDOW(dest->win));
+			if (ui->pages->next)
+				closetab(ui->cur);
+			else
+				closeone(ui);
+		} else {
+			message(ui, "Cannot move this tab to that window");
+		}
+	} else if (IS("tab-select")) {
+		Tab *t;
+
+		t = tabmatch(ui, arg);
+		if (t && !t->closing) {
+			gtk_window_present(GTK_WINDOW(t->owner->win));
+			selecttab(t->owner, t);
+		} else {
+			message(ui, "No matching tab");
+		}
+	} else if (IS("tab-focus") || IS("tab-move")) {
 		tabpos(ui, arg, IS("tab-move"));
 	} else if (IS("tab-only")) {
 		onlytab(ui);
@@ -3404,7 +4332,7 @@ command(Surf *ui, const char *text)
 			closeone(ui);
 		}
 	} else if (IS("undo") && ui->lastclosed) {
-		load(ui, ui->lastclosed, 1);
+		openurl(ui, ui->lastclosed, where ? where : NEWTAB, 0);
 	} else if (IS("insert")) {
 		ui->insert = 1;
 		refresh(ui);
@@ -3440,7 +4368,7 @@ command(Surf *ui, const char *text)
 
 		paste = g_new(Paste, 1);
 		paste->owner = g_rc_box_acquire(ui);
-		paste->tab = tab;
+		paste->tab = where;
 		primary = !strcmp(arg, "-s") || g_str_has_suffix(arg, " -s");
 		gtk_clipboard_request_text(gtk_clipboard_get(primary ?
 		    GDK_SELECTION_PRIMARY : GDK_SELECTION_CLIPBOARD),
@@ -3450,7 +4378,7 @@ command(Surf *ui, const char *text)
 	} else if (IS("style-toggle")) {
 		ui->styles = !ui->styles;
 		b->reload(b);
-	} else if (IS("inspector") && inspector) {
+	} else if ((IS("inspector") || IS("devtools")) && inspector) {
 		info.size = sizeof(info);
 		settings.size = sizeof(settings);
 		h->show_dev_tools(h, &info, NULL, &settings, NULL);
@@ -3480,7 +4408,7 @@ command(Surf *ui, const char *text)
 			restarting = 1;
 			closeall(ui);
 		}
-	} else if (IS("q") || IS("quit") || IS("wq")) {
+	} else if (IS("q") || IS("quit") || IS("wq") || IS("close")) {
 		closeone(ui);
 	} else if (IS("w") || IS("session-save") || IS("session-load")) {
 		session(ui, !IS("session-load"));
@@ -3532,6 +4460,93 @@ counted(Surf *ui, const char *cmd, int n)
 	}
 }
 
+static void
+endkeys(Surf *ui)
+{
+	if (ui->keytimer)
+		g_source_remove(ui->keytimer);
+	ui->keytimer = 0;
+	if (ui->keyhint)
+		gtk_widget_hide(ui->keyhint);
+}
+
+typedef struct {
+	const char *prefix;
+	GList *lines;
+} KeyHint;
+
+static void
+keyline(void *data, const char *key, const char *cmd, int ctrl)
+{
+	KeyHint *hint = data;
+	char *line;
+
+	if (ctrl || !g_str_has_prefix(key, hint->prefix))
+		return;
+	line = g_markup_printf_escaped("%s<span foreground='%s'>%-3s</span> %s",
+	    hint->prefix, dark ? "#91c8ff" : "#075eb5",
+	    key + strlen(hint->prefix), cmd);
+	hint->lines = g_list_insert_sorted(hint->lines, line,
+	    (GCompareFunc)g_strcmp0);
+}
+
+static gboolean
+showkeys(void *data)
+{
+	Surf *ui = data;
+	KeyHint hint = { 0 };
+	GtkWidget *label;
+	GString *text;
+	GList *p;
+	GtkRequisition size;
+	int x, y, height;
+
+	ui->keytimer = 0;
+	if (ui->closing || active != ui || !*ui->chord)
+		return G_SOURCE_REMOVE;
+	hint.prefix = ui->chord;
+	keylist(keyline, &hint);
+	if (!hint.lines)
+		return G_SOURCE_REMOVE;
+	text = g_string_new(NULL);
+	for (p = hint.lines; p; p = p->next) {
+		if (text->len)
+			g_string_append_c(text, '\n');
+		g_string_append(text, p->data);
+	}
+	g_list_free_full(hint.lines, g_free);
+	if (!ui->keyhint) {
+		ui->keyhint = gtk_window_new(GTK_WINDOW_POPUP);
+		gtk_window_set_accept_focus(GTK_WINDOW(ui->keyhint), FALSE);
+		gtk_window_set_transient_for(GTK_WINDOW(ui->keyhint),
+		    GTK_WINDOW(ui->win));
+		label = gtk_label_new(NULL);
+		gtk_widget_set_name(label, "keyhint");
+		gtk_container_add(GTK_CONTAINER(ui->keyhint), label);
+		gtk_widget_show(label);
+	}
+	label = gtk_bin_get_child(GTK_BIN(ui->keyhint));
+	gtk_label_set_markup(GTK_LABEL(label), text->str);
+	g_string_free(text, TRUE);
+	gtk_widget_get_preferred_size(label, NULL, &size);
+	gdk_window_get_origin(gtk_widget_get_window(ui->win), &x, &y);
+	height = gtk_widget_get_allocated_height(ui->win);
+	if (gtk_widget_get_visible(ui->status))
+		height -= gtk_widget_get_allocated_height(ui->status);
+	gtk_window_resize(GTK_WINDOW(ui->keyhint), size.width, size.height);
+	gtk_window_move(GTK_WINDOW(ui->keyhint), x,
+	    y + MAX(0, height - size.height));
+	gtk_widget_show(ui->keyhint);
+	return G_SOURCE_REMOVE;
+}
+
+static gboolean
+deactivated(GtkWidget *widget, GdkEventFocus *event, void *data)
+{
+	endkeys(data);
+	return FALSE;
+}
+
 static int
 handlekey(Surf *ui, const cef_key_event_t *ev)
 {
@@ -3542,6 +4557,8 @@ handlekey(Surf *ui, const cef_key_event_t *ev)
 
 	if (!ui || ui->closing)
 		return 0;
+	if (ev->type == KEYEVENT_RAWKEYDOWN)
+		endkeys(ui);
 	active = ui;
 	if (gtk_widget_get_visible(ui->entry))
 		return 1;
@@ -3574,13 +4591,17 @@ handlekey(Surf *ui, const cef_key_event_t *ev)
 		ui->chord[0] = ui->count = 0;
 		return 1;
 	}
+	if (ctrl && shift && key == XK_ISO_Left_Tab)
+		return 1;
 	if (key == XK_F5 || (ctrl && (key == XK_Page_Up ||
 	    key == XK_Page_Down || key == XK_Tab))) {
 		ui->chord[0] = ui->count = 0;
 		if (key == XK_F5)
 			command(ui, ctrl ? "reload!" : "reload");
-		else if (key == XK_Tab)
-			command(ui, "tab-focus last");
+		else if (key == XK_Tab) {
+			if (!shift)
+				command(ui, "tab-focus last");
+		}
 		else
 			command(ui, key == XK_Page_Up ? "tab-prev" : "tab-next");
 		return 1;
@@ -3597,13 +4618,20 @@ handlekey(Surf *ui, const cef_key_event_t *ev)
 		else {
 			script(ui, "document.activeElement?.blur()");
 			find(ui, NULL, 0, 0);
-			ui->cur->browser->stop_load(ui->cur->browser);
+			gtk_window_unfullscreen(GTK_WINDOW(ui->win));
 		}
 		refresh(ui);
 		return 1;
 	}
-	if (ctrl && key == XK_Return) {
-		prompt(ui, ":open ");
+	if (ui->hinting && (key == XK_Return ||
+	    (ctrl && (key == XK_r || key == XK_f || key == XK_b)))) {
+		if (key == XK_Return) {
+			hint(ui, NULL, 'a');
+		} else {
+			hint(ui, NULL, 27);
+			hint(ui, key == XK_r ? "hint-rapid-bg" :
+			    key == XK_b ? "hint-bg" : "hint", 0);
+		}
 		return 1;
 	}
 	if (key == XK_F11) {
@@ -3641,6 +4669,8 @@ handlekey(Surf *ui, const cef_key_event_t *ev)
 		ui->chord[0] = ui->count = 0;
 	if (cmd && *cmd)
 		counted(ui, cmd, n);
+	else if (cmd && !ctrl)
+		ui->keytimer = g_timeout_add(500, showkeys, ui);
 	return cmd != NULL;
 }
 
@@ -3668,7 +4698,7 @@ keyevent(cef_keyboard_handler_t *self, cef_browser_t *browser,
 
 enum {
 	CLICK = 1, IMAGE, DOWNLOAD, ZOTERO, TAB, BG, YANK, PRIMARY, FILL,
-	FILLTAB, IMG, IMGTAB, SAVE, INPUT
+	FILLTAB, IMG, IMGTAB, SAVE, INPUT, WINHINT, HOVER, RAPIDBG, RAPIDWIN
 };
 
 static void
@@ -3686,17 +4716,26 @@ hintresult(cef_dev_tools_message_observer_t *self, cef_browser_t *browser,
 
 	t = lookup(browser);
 	DROP(browser);
-	if (!t || !t->pending || id != t->pending)
+	if (!t || !id || (id != t->pending && id != t->metrics))
 		return;
 	ui = t->owner;
 	if (ui->closing || t != ui->cur)
 		return;
-	t->pending = 0;
+	if (id == t->pending)
+		t->pending = 0;
 	if (!ok || !data || !(json = cef_parse_json_buffer(data, size,
 	    JSON_PARSER_RFC)))
 		return;
 	root = json->get_dictionary(json);
 	if (!root) {
+		DROP(json);
+		return;
+	}
+	if (id == t->metrics) {
+		t->metrics = 0;
+		if (gtk_widget_get_visible(ui->entry))
+			positionresult(ui, root);
+		DROP(root);
 		DROP(json);
 		return;
 	}
@@ -3718,7 +4757,9 @@ hintresult(cef_dev_tools_message_observer_t *self, cef_browser_t *browser,
 	if (value)
 		cef_string_userfree_free(value);
 	if (!g_str_has_prefix(url, "https://") &&
-	    !g_str_has_prefix(url, "http://")) {
+	    !g_str_has_prefix(url, "http://") &&
+	    !(g_str_has_prefix(t->url, "file://") &&
+	    g_str_has_prefix(url, "file://"))) {
 		message(ui, "No web link selected");
 	} else if (t->mode == IMAGE) {
 		escaped = g_uri_escape_string(url, NULL, FALSE);
@@ -3729,13 +4770,21 @@ hintresult(cef_dev_tools_message_observer_t *self, cef_browser_t *browser,
 		g_free(escaped);
 	} else if (t->mode == YANK || t->mode == PRIMARY) {
 		copytext(ui, url, t->mode == PRIMARY);
-	} else if (t->mode == TAB || t->mode == BG || t->mode == IMGTAB) {
-		load(ui, url, t->mode == BG ? 2 : 1);
+	} else if (t->mode == WINHINT || t->mode == RAPIDWIN) {
+		openurl(ui, url, NEWWINDOW, 0);
+		if (t->mode == RAPIDWIN)
+			hint(ui, "hint-rapid-window", 0);
+	} else if (t->mode == TAB || t->mode == BG || t->mode == IMGTAB ||
+	    t->mode == RAPIDBG) {
+		openurl(ui, url, t->mode == BG || t->mode == RAPIDBG ?
+		    BACKGROUND : NEWTAB, 1);
+		if (t->mode == RAPIDBG)
+			hint(ui, "hint-rapid-bg", 0);
 	} else if (t->mode == IMG) {
 		load(ui, url, 0);
 	} else if (t->mode == FILL || t->mode == FILLTAB) {
 		target = g_strconcat(t->mode == FILL ? ":open " :
-		    ":open -t ", url, NULL);
+		    ":open -t -r ", url, NULL);
 		prompt(ui, target);
 		g_free(target);
 	} else if (t->mode == SAVE) {
@@ -3767,7 +4816,8 @@ hint(Surf *ui, const char *mode, int key)
 			"", "hint", "hint-image", "hint-download", "hint-zotero",
 			"hint-tab", "hint-bg", "hint-yank", "hint-primary",
 			"hint-fill", "hint-fill-tab", "hint-img", "hint-img-tab",
-			"hint-save", "hint-input"
+			"hint-save", "hint-input", "hint-window", "hint-hover",
+			"hint-rapid-bg", "hint-rapid-window"
 		};
 		size_t i;
 
@@ -3779,7 +4829,7 @@ hint(Surf *ui, const char *mode, int key)
 			return;
 		}
 		ui->hinting = i;
-		if (ui->hinting == CLICK)
+		if (ui->hinting == CLICK || ui->hinting == HOVER)
 			selector = "a[href],button,input,textarea,select,[role=button]";
 		else if (ui->hinting == INPUT)
 			selector = "input:not([type=hidden]),textarea,[contenteditable]";
@@ -3810,8 +4860,11 @@ hint(Surf *ui, const char *mode, int key)
 	    "delete window.surfHints;if(!a)return '';"
 	    "%s})()", key - 'a', ui->hinting == CLICK ?
 	    "a.focus();a.click()" : ui->hinting == INPUT ? "a.focus()" :
+	    ui->hinting == HOVER ? "a.dispatchEvent(new MouseEvent("
+	    "'mouseover',{bubbles:true,view:window}))" :
 	    "return a.currentSrc||a.href||''");
-	if (ui->hinting == CLICK || ui->hinting == INPUT || key == 27) {
+	if (ui->hinting == CLICK || ui->hinting == INPUT ||
+	    ui->hinting == HOVER || key == 27) {
 		script(ui, js);
 	} else {
 		host = ui->cur->host;
@@ -3999,10 +5052,11 @@ window(Window embed)
 {
 	Surf *ui;
 	GdkWindow *w;
-	GtkWidget *box;
-	size_t i;
+	GtkWidget *box, *line;
+	static int number;
 
 	ui = g_rc_box_new0(Surf);
+	ui->number = number++;
 	windows = g_list_append(windows, ui);
 	active = ui;
 	ui->showtabs = !kiosk;
@@ -4016,6 +5070,8 @@ window(Window embed)
 	    gtk_widget_get_screen(ui->win), XVisualIDFromVisual(
 	    DefaultVisual(display, DefaultScreen(display)))));
 	g_signal_connect(ui->win, "focus-in-event", G_CALLBACK(activated), ui);
+	g_signal_connect(ui->win, "focus-out-event",
+	    G_CALLBACK(deactivated), ui);
 	g_signal_connect(ui->win, "delete-event", G_CALLBACK(deleted), ui);
 	g_signal_connect(ui->win, "key-press-event", G_CALLBACK(stripkey), ui);
 	gtk_widget_add_events(ui->win, GDK_BUTTON_PRESS_MASK);
@@ -4027,31 +5083,40 @@ window(Window embed)
 	ui->stack = gtk_stack_new();
 	gtk_box_pack_start(GTK_BOX(box), ui->stack, TRUE, TRUE, 0);
 	ui->status = label(box);
-	ui->menu = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
+	ui->menu = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
 	gtk_box_pack_start(GTK_BOX(box), ui->menu, FALSE, FALSE, 0);
-	ui->heading = label(ui->menu);
 	ui->choices = g_array_new(FALSE, FALSE, sizeof(Choice));
 	g_array_set_clear_func(ui->choices, freechoice);
-	for (i = 0; i < G_N_ELEMENTS(ui->rows); i++) {
-		ui->rows[i] = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
-		gtk_box_pack_start(GTK_BOX(ui->menu), ui->rows[i],
-		    FALSE, FALSE, 0);
-		ui->names[i] = label(ui->rows[i]);
-		gtk_label_set_width_chars(GTK_LABEL(ui->names[i]), 40);
-		gtk_label_set_max_width_chars(GTK_LABEL(ui->names[i]), 40);
-		ui->urls[i] = label(ui->rows[i]);
-		gtk_box_set_child_packing(GTK_BOX(ui->rows[i]), ui->urls[i],
-		    TRUE, TRUE, 0, GTK_PACK_START);
-	}
+	ui->list = gtk_drawing_area_new();
+	gtk_widget_add_events(ui->list, GDK_BUTTON_PRESS_MASK |
+	    GDK_SCROLL_MASK | GDK_SMOOTH_SCROLL_MASK);
+	gtk_box_pack_start(GTK_BOX(ui->menu), ui->list, TRUE, TRUE, 0);
+	gtk_widget_show(ui->list);
+	ui->scroll = gtk_adjustment_new(0, 0, 1, 1, 1, 1);
+	ui->scrollbar = gtk_scrollbar_new(GTK_ORIENTATION_VERTICAL, ui->scroll);
+	gtk_box_pack_end(GTK_BOX(ui->menu), ui->scrollbar, FALSE, FALSE, 0);
+	g_signal_connect_swapped(ui->scroll, "value-changed",
+	    G_CALLBACK(gtk_widget_queue_draw), ui->list);
+	g_signal_connect(ui->list, "draw", G_CALLBACK(drawmenu), ui);
+	g_signal_connect(ui->list, "scroll-event", G_CALLBACK(scrollmenu), ui);
+	g_signal_connect(ui->list, "button-press-event",
+	    G_CALLBACK(clickmenu), ui);
 	ui->bar = gtk_event_box_new();
-	gtk_widget_add_events(ui->bar, GDK_KEY_PRESS_MASK |
-	    GDK_KEY_RELEASE_MASK);
+	gtk_widget_add_events(ui->bar,
+	    GDK_KEY_PRESS_MASK | GDK_KEY_RELEASE_MASK);
 	g_signal_connect(ui->bar, "key-press-event", G_CALLBACK(forwardkey), ui);
 	gtk_box_pack_start(GTK_BOX(box), ui->bar, FALSE, FALSE, 0);
+	line = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+	gtk_container_add(GTK_CONTAINER(ui->bar), line);
 	ui->entry = gtk_entry_new();
-	gtk_container_add(GTK_CONTAINER(ui->bar), ui->entry);
+	gtk_box_pack_start(GTK_BOX(line), ui->entry, TRUE, TRUE, 0);
+	ui->context = label(line);
+	gtk_widget_set_name(ui->context, "context");
+	gtk_label_set_ellipsize(GTK_LABEL(ui->context), PANGO_ELLIPSIZE_MIDDLE);
+
 	g_signal_connect(ui->entry, "key-press-event", G_CALLBACK(editkey), ui);
 	g_signal_connect(ui->entry, "changed", G_CALLBACK(changed), ui);
+	g_signal_connect(ui->win, "size-allocate", G_CALLBACK(resizemenu), ui);
 	watchtheme(ui);
 	gtk_widget_show(ui->stack);
 	gtk_widget_show(box);
@@ -4239,8 +5304,12 @@ loaded(cef_load_handler_t *self, cef_browser_t *browser, cef_frame_t *frame,
 	if (!t || !frame->is_main(frame))
 		goto done;
 	ui = t->owner;
-	if (!strcmp(t->url, "about:blank"))
+	if (!strcmp(t->url, "about:blank")) {
 		blank(frame);
+		if (t->marks && !private)
+			showmarks(frame, t->marks == 2);
+	}
+	t->marks = 0;
 	parsed = g_uri_parse(t->url, G_URI_FLAGS_ENCODED, NULL);
 	if (!parsed)
 		goto done;
@@ -4680,6 +5749,7 @@ main(int argc, char **argv)
 	client.get_keyboard_handler = getkeyboard;
 	client.get_focus_handler = getfocushandler;
 	focushandler.on_set_focus = setfocus;
+	focushandler.on_got_focus = gotfocus;
 	client.get_download_handler = getdownloads;
 	life.on_before_close = closed;
 	life.on_before_popup = popup;
@@ -4719,5 +5789,6 @@ main(int argc, char **argv)
 	g_strfreev(argv);
 	if (blocked)
 		g_hash_table_unref(blocked);
+	g_clear_pointer(&visits, g_array_unref);
 	return 0;
 }

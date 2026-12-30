@@ -19,13 +19,14 @@ static char *__null_terminated _Owned search(const char *text);
 static char *__null_terminated _Owned fileurl(const char *s);
 static char *__null_terminated _Owned route(const char *s);
 static int validkey(const char *key);
-static void addmark(GHashTable *marks,
+static void addmark(GHashTable *marks, GQueue *_Nullable order,
     const char *__counted_by(k) key, size_t k,
     const char *__counted_by(v) value, size_t v);
-static void parsemarks(GHashTable *marks, char *__counted_by(n) buf,
-    size_t n, int quick);
-static int readmarks(GHashTable *marks, const char *path, int quick);
-static GHashTable *loadmarks(int quick);
+static void parsemarks(GHashTable *marks, GQueue *_Nullable order,
+    char *__counted_by(n) buf, size_t n, int quick);
+static int readmarks(GHashTable *marks, GQueue *_Nullable order,
+    const char *path, int quick);
+static GHashTable *loadmarks(int quick, GQueue *_Nullable order);
 static int save(const char *key, const char *_Nullable url, int quick);
 static void list(int quick, const char *_Nullable filter,
     void (*emit)(void *, const char *, const char *), void *data);
@@ -41,6 +42,19 @@ join(const char *a, const char *b, const char *c)
 	(g_string_append)(out, b);
 	(g_string_append)(out, c);
 	return g_string_free_and_steal(out);
+}
+
+void
+enginelist(void (*emit)(void *, const char *, const char *), void *data)
+{
+	char *__null_terminated _Owned url;
+	size_t i;
+
+	for (i = 1; i < G_N_ELEMENTS(engines); i++) {
+		url = join(engines[i].prefix, "{}", engines[i].suffix);
+		emit(data, engines[i].name, url);
+		free(url);
+	}
 }
 
 static char *__null_terminated _Owned
@@ -162,16 +176,22 @@ validkey(const char *key)
 }
 
 __unsafe static void
-addmark(GHashTable *marks, const char *__counted_by(k) key, size_t k,
+addmark(GHashTable *marks, GQueue *_Nullable order,
+    const char *__counted_by(k) key, size_t k,
     const char *__counted_by(v) value, size_t v)
 {
-	if (g_utf8_validate(key, -1, NULL) && g_utf8_validate(value, -1, NULL))
-		g_hash_table_replace(marks, g_strdup(key), g_strdup(value));
+	if (!g_utf8_validate(key, -1, NULL) ||
+	    !g_utf8_validate(value, -1, NULL))
+		return;
+	if (order && !g_hash_table_contains(marks, key))
+		g_queue_push_tail(order, g_strdup(key));
+	g_hash_table_replace(marks, g_strdup(key), g_strdup(value));
 }
 
 /* Quickmarks end with a URL. Bookmarks begin with one. */
 static void
-parsemarks(GHashTable *marks, char *__counted_by(n) buf, size_t n, int quick)
+parsemarks(GHashTable *marks, GQueue *_Nullable order,
+    char *__counted_by(n) buf, size_t n, int quick)
 {
 	size_t end, i, key, split, value;
 
@@ -204,13 +224,14 @@ parsemarks(GHashTable *marks, char *__counted_by(n) buf, size_t n, int quick)
 		}
 		buf[split] = '\0';
 		buf[end] = '\0';
-		addmark(marks, buf + key, split - key + 1, buf + value,
+		addmark(marks, order, buf + key, split - key + 1, buf + value,
 		    end - value + 1);
 	}
 }
 
 __unsafe static int
-readmarks(GHashTable *marks, const char *path, int quick)
+readmarks(GHashTable *marks, GQueue *_Nullable order,
+    const char *path, int quick)
 {
 	GError *__single err = NULL;
 	char *__single buf;
@@ -224,14 +245,14 @@ readmarks(GHashTable *marks, const char *path, int quick)
 		return ok;
 	}
 	/* g_file_get_contents includes one trailing NUL. */
-	parsemarks(marks, __unsafe_forge_bidi_indexable(char *, buf,
+	parsemarks(marks, order, __unsafe_forge_bidi_indexable(char *, buf,
 	    len + 1), len + 1, quick);
 	g_free(buf);
 	return 1;
 }
 
 __unsafe static GHashTable *
-loadmarks(int quick)
+loadmarks(int quick, GQueue *_Nullable order)
 {
 	GHashTable *marks;
 	const char *__single dir;
@@ -241,11 +262,11 @@ loadmarks(int quick)
 	marks = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
 	path = g_build_filename(dir, "qutebrowser",
 	    quick ? "quickmarks" : "bookmarks/urls", NULL);
-	readmarks(marks, path, quick);
+	readmarks(marks, order, path, quick);
 	g_free(path);
 	path = g_build_filename(dir, "surf",
 	    quick ? "quickmarks" : "bookmarks", NULL);
-	readmarks(marks, path, quick);
+	readmarks(marks, order, path, quick);
 	g_free(path);
 	return marks;
 }
@@ -256,7 +277,7 @@ markget(const char *name)
 	GHashTable *marks;
 	char *__null_terminated _Nullable url;
 
-	marks = loadmarks(1);
+	marks = loadmarks(1, NULL);
 	url = g_strdup(g_hash_table_lookup(marks, name));
 	g_hash_table_unref(marks);
 	return url;
@@ -275,7 +296,7 @@ save(const char *key, const char *_Nullable url, int quick)
 	path = g_build_filename(dir, quick ? "quickmarks" : "bookmarks", NULL);
 	marks = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
 	if (g_mkdir_with_parents(dir, 0700) < 0 ||
-	    !readmarks(marks, path, quick))
+	    !readmarks(marks, NULL, path, quick))
 		goto done;
 	if (url)
 		g_hash_table_replace(marks, g_strdup(key),
@@ -313,6 +334,12 @@ markset(const char *name, const char *_Nullable url)
 }
 
 int
+unbookmark(const char *url)
+{
+	return save(url, NULL, 0);
+}
+
+int
 bookmark(const char *url)
 {
 	return *url && !strpbrk(url, " \t\r\n") && save(url, url, 0);
@@ -323,24 +350,20 @@ list(int quick, const char *_Nullable filter,
     void (*emit)(void *, const char *, const char *), void *data)
 {
 	GHashTable *marks;
-	GList *keys, *p;
+	GList *p;
+	GQueue order = G_QUEUE_INIT;
 	const char *__single key, *__single value;
 
-	marks = loadmarks(quick);
-	keys = g_hash_table_get_keys(marks);
-	keys = g_list_sort(keys, (GCompareFunc)g_strcmp0);
-	for (p = keys; p; p = p->next) {
+	marks = loadmarks(quick, &order);
+	for (p = order.head; p; p = p->next) {
 		key = p->data;
 		value = g_hash_table_lookup(marks, key);
 		if (filter && *filter && !g_str_match_string(filter, key, TRUE)
 		    && !g_str_match_string(filter, value, TRUE))
 			continue;
-		if (quick)
-			emit(data, key, value);
-		else
-			emit(data, *value ? value : key, key);
+		emit(data, key, value);
 	}
-	g_list_free(keys);
+	g_queue_clear_full(&order, g_free);
 	g_hash_table_unref(marks);
 }
 

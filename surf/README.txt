@@ -39,7 +39,12 @@ Examples
 Press o to open a URL or search. Kagi is the default. Use t for a new tab,
 m to name a quickmark, ,q to recall one, B to load one in a new tab,
 or / to find text on the page. go edits the current URL.
-Tab and Shift-Tab cycle matches. Escape returns to browsing.
+The open menu lists search engines first, then quickmarks, bookmarks,
+history and matching file paths. Tab and Shift-Tab cycle matches.
+Ctrl-Tab and Ctrl-Shift-Tab jump between groups. Escape returns to
+browsing. Use wo to open in a new window or xo for a background tab.
+Use T for tabs in this window and gt for tabs in every normal window.
+Pause after the first key of a chord to see the matching bindings.
 
 Press Ctrl-n or type :window for a new normal window. Each window has
 its own tabs and pins. Normal windows share cookies, logins and
@@ -86,7 +91,7 @@ Data
 Surf reads qutebrowser quickmarks and bookmarks without writing to them.
 Surf writes its own files under $XDG_CONFIG_HOME/surf and Chromium uses
 $XDG_DATA_HOME/surf/cef. A second launch opens a tab in the running profile.
-The history menu reads qutebrowser's completion database read-only.
+The open menu reads qutebrowser's completion database read-only.
 In the prompt, Ctrl-p and Ctrl-n recall commands. Ctrl-w removes a word.
 Type :theme to switch between the light and dark states of Folio in all
 normal windows. Use :theme light or :theme dark to set a state directly.

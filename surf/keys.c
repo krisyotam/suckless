@@ -33,3 +33,14 @@ binding(const char *chord, int ctrl)
 		return "";
 	return NULL;
 }
+
+void
+keylist(void (*emit)(void *, const char *, const char *, int), void *data)
+{
+	size_t i;
+
+	for (i = 0; i < LENGTH(keys); i++)
+		emit(data, keys[i].key, keys[i].cmd, 0);
+	for (i = 0; i < LENGTH(ctrlkeys); i++)
+		emit(data, ctrlkeys[i].key, ctrlkeys[i].cmd, 1);
+}

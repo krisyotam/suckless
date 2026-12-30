@@ -67,7 +67,17 @@ Print the CEF and Chromium version.
 .B o, go, O, t, gO
 Open a URL or search, edit the current URL, open a new tab (O or t),
 or edit the current URL in a new tab.
-Tab and Shift-Tab cycle completions. Use Return to accept or Escape to cancel.
+Tab and Shift-Tab cycle completions. Ctrl-Tab and Ctrl-Shift-Tab jump
+between categories. Page Up and Page Down move by a page. Ctrl-c copies
+the selected completion. Use Return to accept, Ctrl-Return to keep the
+prompt open, or Escape to cancel.
+.TP
+.B xo, xO, wo, wO
+Open in a background tab or a new window. Capital O fills the current URL.
+.TP
+.B wb, wB, wp, wP, wf, wh, wl
+Open a quickmark, bookmark, clipboard, primary selection, hinted link,
+previous page or next page in another window.
 .TP
 .B m, ,q, B, gn, M
 Save a named quickmark, load one here, load in a new tab (B or gn), or bookmark.
@@ -106,8 +116,13 @@ Edit the URL, stop, find, bookmark, go home, go forward or reload.
 Scroll one page forward or back, or half a page down or up.
 .TP
 .B gt, T, g0, g$, gJ, gK, gC, co
-Select a tab by name or number, go to the first or last tab, move right
-or left, clone the current URL, or close the other unpinned tabs.
+Use gt to select across windows and T to focus a tab in this window.
+Go to the first or last tab, move right or left, clone the current URL,
+or close the other unpinned tabs.
+.TP
+.B gD, U, Sq, Sb
+Move the current URL to another window, reopen a closed tab in another
+window, list saved marks, or jump to the bookmarks section.
 .TP
 .B Ctrl-n, Ctrl-Shift-n
 Open another normal window or a private window, respectively.
@@ -147,8 +162,10 @@ List configured extensions, open the extension prompt, or add a directory.
 .SH COMMANDS
 Press colon to enter a command.
 .TP
-.B :open [\-t] query
-Open a URL or search in the current tab or a new one. Examples include
+.B :open [\-t|\-b|\-w|\-p] query
+Open a URL, quickmark or search. The menu groups search engines,
+quickmarks, bookmarks, history and local paths. The flags select a new
+tab, background tab, new window or private window. Examples include
 .B gh surf
 and
 .BR "wiki Chromium" .
