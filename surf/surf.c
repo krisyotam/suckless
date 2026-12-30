@@ -527,6 +527,9 @@ lookup(cef_browser_t *browser)
 
 /* The tab strip and extension actions share one row. */
 static GtkWidget *strip, *pagesbox;
+static Tab *dragtab;
+static int dragstart, dragoffset, dragx;
+static unsigned int dragtimer;
 static char *addonpaths;
 static cef_registration_t *installs, *pins;
 static cef_preference_manager_t *addonprefs;
@@ -1332,40 +1335,82 @@ drawtab(GtkWidget *widget, cairo_t *cr, void *data)
 	return FALSE;
 }
 
-static gboolean
-tabevent(GtkWidget *widget, GdkEvent *ev, void *data)
+static int
+pincount(void)
 {
-	Tab *t = data;
-	double x, y;
-	int over, close, left;
+	GList *p;
+	int n = 0;
 
-	if (ev->type != GDK_BUTTON_PRESS && ev->type != GDK_ENTER_NOTIFY &&
-	    ev->type != GDK_LEAVE_NOTIFY && ev->type != GDK_MOTION_NOTIFY)
-		return FALSE;
-	if (!gdk_event_get_coords(ev, &x, &y))
-		return FALSE;
-	over = ev->type != GDK_LEAVE_NOTIFY;
-	left = gtk_widget_get_allocated_width(widget) - 16;
-	close = !t->pinned && over && fabs(x - left) <= 8 &&
-	    fabs(y - ROW / 2) <= 8;
-	if (t->hover != over || t->hoverclose != close) {
-		t->hover = over;
-		t->hoverclose = close;
-		gtk_widget_queue_draw(pagesbox);
+	for (p = pages; p; p = p->next)
+		if (((Tab *)p->data)->pinned)
+			n++;
+	return n;
+}
+
+static void
+movetab(Tab *t, int pos)
+{
+	int pins, total;
+
+	pins = pincount();
+	total = g_list_length(pages);
+	pos = t->pinned ? CLAMP(pos, 0, pins - 1) : CLAMP(pos, pins, total - 1);
+	if (g_list_index(pages, t) == pos)
+		return;
+	pages = g_list_remove(pages, t);
+	pages = g_list_insert(pages, t, pos);
+	gtk_box_reorder_child(GTK_BOX(pagesbox), t->button, pos);
+	gtk_widget_queue_draw(pagesbox);
+}
+
+static void
+enddrag(void)
+{
+	if (dragtimer)
+		g_source_remove(dragtimer);
+	dragtimer = 0;
+	dragtab = NULL;
+}
+
+/* Keep the grab point relative to the viewport as the button moves. */
+static void
+dragmove(void)
+{
+	GtkAdjustment *adj;
+	int width, x, first;
+
+	adj = gtk_scrolled_window_get_hadjustment(GTK_SCROLLED_WINDOW(strip));
+	width = gtk_widget_get_allocated_width(dragtab->button);
+	first = dragtab->pinned ? 0 : pincount();
+	x = dragx + gtk_adjustment_get_value(adj) - dragoffset - first * ROW;
+	movetab(dragtab, first + (int)floor((double)x / width + .5));
+}
+
+static gboolean
+dragscroll(void *data)
+{
+	GtkAdjustment *adj;
+	int offset, visible, limit, step = 0;
+
+	if (!dragtab || dragtab->closing || !showtabs) {
+		dragtimer = 0;
+		dragtab = NULL;
+		return G_SOURCE_REMOVE;
 	}
-	if (ev->type != GDK_BUTTON_PRESS)
-		return FALSE;
-	hidepanel();
-	if (!t->pinned && (ev->button.button == 2 ||
-	    (ev->button.button == 1 && close))) {
-		if (pages->next)
-			closetab(t);
-		else
-			closeall();
-	} else if (ev->button.button == 1) {
-		selecttab(t);
+	adj = gtk_scrolled_window_get_hadjustment(GTK_SCROLLED_WINDOW(strip));
+	visible = gtk_adjustment_get_page_size(adj);
+	offset = gtk_adjustment_get_value(adj);
+	limit = dragtab->pinned ? pincount() * ROW :
+	    gtk_adjustment_get_upper(adj);
+	if (dragx <= 12 && offset > 0)
+		step = -MIN(ROW, offset);
+	else if (dragx >= visible - 12 && offset + visible < limit)
+		step = MIN(ROW, limit - offset - visible);
+	if (step) {
+		gtk_adjustment_set_value(adj, offset + step);
+		dragmove();
 	}
-	return TRUE;
+	return G_SOURCE_CONTINUE;
 }
 
 static void
@@ -1374,40 +1419,111 @@ reveal(GtkWidget *widget, GtkAllocation *rect, void *data)
 	GtkAdjustment *adj;
 	GtkAllocation bounds;
 
-	if (!cur || !cur->button || !showtabs)
+	if (!cur || !cur->button || !showtabs || dragtimer)
 		return;
 	adj = gtk_scrolled_window_get_hadjustment(GTK_SCROLLED_WINDOW(strip));
 	gtk_widget_get_allocation(cur->button, &bounds);
 	gtk_adjustment_clamp_page(adj, bounds.x, bounds.x + bounds.width);
 }
 
+static Tab *
+tabat(int x, int y, int *left)
+{
+	GtkAllocation rect;
+	GList *p;
+	Tab *t, *hit = NULL;
+	int over, close;
+
+	for (p = pages; p; p = p->next) {
+		t = p->data;
+		gtk_widget_get_allocation(t->button, &rect);
+		over = y >= 0 && y < rect.height && x >= rect.x &&
+		    x < rect.x + rect.width;
+		close = over && !t->pinned && abs(x - rect.x - rect.width +
+		    16) <= 8 && abs(y - ROW / 2) <= 8;
+		if (over) {
+			hit = t;
+			*left = rect.x;
+		}
+		if (t->hover != over || t->hoverclose != close) {
+			t->hover = over;
+			t->hoverclose = close;
+			gtk_widget_queue_draw(pagesbox);
+		}
+	}
+	return hit;
+}
+
+static gboolean
+tabevent(GtkWidget *widget, GdkEvent *ev, void *data)
+{
+	GtkAdjustment *adj;
+	Tab *t;
+	double x, y;
+	int left = 0;
+
+	if (ev->type == GDK_GRAB_BROKEN || (ev->type == GDK_MOTION_NOTIFY &&
+	    !(ev->motion.state & GDK_BUTTON1_MASK)))
+		enddrag();
+	if (!gdk_event_get_coords(ev, &x, &y))
+		return FALSE;
+	if (dragtab && (ev->type == GDK_MOTION_NOTIFY ||
+	    (ev->type == GDK_BUTTON_RELEASE && ev->button.button == 1))) {
+		if (dragtimer || gtk_drag_check_threshold(widget, dragstart, 0,
+		    x, 0)) {
+			dragx = x;
+			if (!dragtimer && ev->type == GDK_MOTION_NOTIFY)
+				dragtimer = g_timeout_add(60, dragscroll, NULL);
+			dragmove();
+		}
+		if (ev->type == GDK_BUTTON_RELEASE) {
+			enddrag();
+			reveal(NULL, NULL, NULL);
+		}
+		return TRUE;
+	}
+	if (ev->type != GDK_BUTTON_PRESS && ev->type != GDK_ENTER_NOTIFY &&
+	    ev->type != GDK_LEAVE_NOTIFY && ev->type != GDK_MOTION_NOTIFY)
+		return FALSE;
+	adj = gtk_scrolled_window_get_hadjustment(GTK_SCROLLED_WINDOW(strip));
+	t = tabat(x + gtk_adjustment_get_value(adj),
+	    ev->type == GDK_LEAVE_NOTIFY ? -1 : y, &left);
+	if (!t || ev->type != GDK_BUTTON_PRESS)
+		return FALSE;
+	hidepanel();
+	if (!t->pinned && (ev->button.button == 2 ||
+	    (ev->button.button == 1 && t->hoverclose))) {
+		if (pages->next)
+			closetab(t);
+		else
+			closeall();
+	} else if (ev->button.button == 1 && !t->closing) {
+		dragstart = x;
+		dragoffset = x + gtk_adjustment_get_value(adj) - left;
+		selecttab(t);
+		dragtab = t;
+	}
+	return TRUE;
+}
+
 static void
 addtab(Tab *t)
 {
 	t->button = gtk_drawing_area_new();
-	gtk_widget_add_events(t->button, GDK_BUTTON_PRESS_MASK |
-	    GDK_ENTER_NOTIFY_MASK | GDK_LEAVE_NOTIFY_MASK |
-	    GDK_POINTER_MOTION_MASK);
 	gtk_box_pack_start(GTK_BOX(pagesbox), t->button, FALSE, FALSE, 0);
-	g_signal_connect(t->button, "event", G_CALLBACK(tabevent), t);
 	g_signal_connect(t->button, "draw", G_CALLBACK(drawtab), t);
 	gtk_widget_show(t->button);
 }
 
-static void
-tablabels(void)
+static gboolean
+tablabels(void *data)
 {
 	Tab *t;
 	GList *p;
-	int width, pins = 0, normal = 0;
+	int width, pins, normal;
 
-	for (p = pages; p; p = p->next) {
-		t = p->data;
-		if (t->pinned)
-			pins++;
-		else
-			normal++;
-	}
+	pins = pincount();
+	normal = g_list_length(pages) - pins;
 	width = gtk_widget_get_allocated_width(strip) - pins * ROW;
 	width = CLAMP(width / MAX(1, normal), MINWIDTH, MAXWIDTH);
 	for (p = pages; p; p = p->next) {
@@ -1417,6 +1533,7 @@ tablabels(void)
 		gtk_widget_queue_draw(t->button);
 	}
 	reveal(NULL, NULL, NULL);
+	return G_SOURCE_REMOVE;
 }
 
 static void
@@ -1426,19 +1543,29 @@ stripresize(GtkWidget *widget, GtkAllocation *rect, void *data)
 
 	if (width != rect->width) {
 		width = rect->width;
-		tablabels();
+		g_idle_add(tablabels, NULL);
 	}
 }
 
 static void
 topbar(GtkWidget *box)
 {
+	GtkWidget *events;
+
 	tabs = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
 	gtk_box_pack_start(GTK_BOX(box), tabs, FALSE, FALSE, 0);
+	/* Keep one input window above the scrolling, moving tab cells. */
+	events = gtk_event_box_new();
+	gtk_event_box_set_above_child(GTK_EVENT_BOX(events), TRUE);
+	gtk_widget_add_events(events, GDK_BUTTON_PRESS_MASK |
+	    GDK_BUTTON_RELEASE_MASK | GDK_ENTER_NOTIFY_MASK |
+	    GDK_LEAVE_NOTIFY_MASK | GDK_POINTER_MOTION_MASK);
+	g_signal_connect(events, "event", G_CALLBACK(tabevent), NULL);
+	gtk_box_pack_start(GTK_BOX(tabs), events, TRUE, TRUE, 0);
 	strip = gtk_scrolled_window_new(NULL, NULL);
 	gtk_scrolled_window_set_policy(GTK_SCROLLED_WINDOW(strip),
 	    GTK_POLICY_EXTERNAL, GTK_POLICY_NEVER);
-	gtk_box_pack_start(GTK_BOX(tabs), strip, TRUE, TRUE, 0);
+	gtk_container_add(GTK_CONTAINER(events), strip);
 	pagesbox = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
 	gtk_container_add(GTK_CONTAINER(strip), pagesbox);
 	g_signal_connect(strip, "size-allocate", G_CALLBACK(stripresize), NULL);
@@ -1474,7 +1601,7 @@ refresh(void)
 		    !gtk_widget_get_visible(entry));
 	}
 	if (showtabs)
-		tablabels();
+		tablabels(NULL);
 }
 
 static gboolean
@@ -1559,6 +1686,7 @@ selecttab(Tab *t)
 {
 	if (!t || t->closing)
 		return;
+	enddrag();
 	hidepanel();
 	if (cur && cur != t && !cur->closing) {
 		cur->host->set_focus(cur->host, 0);
@@ -1677,6 +1805,8 @@ closed(cef_life_span_handler_t *self, cef_browser_t *browser)
 	DROP(browser);
 	if (!t)
 		return;
+	if (t == dragtab)
+		enddrag();
 	p = g_list_find(pages, t);
 	next = p->next ? p->next->data : p->prev ? p->prev->data : NULL;
 	pages = g_list_delete_link(pages, p);
@@ -1715,19 +1845,21 @@ tabpos(const char *arg, int move)
 	Tab *target;
 	GList *p;
 	char *end;
-	int total, pos;
+	int first, last, total, pos;
 	gint64 n;
 
 	total = g_list_length(pages);
 	pos = g_list_index(pages, cur);
+	first = move && !cur->pinned ? pincount() : 0;
+	last = move && cur->pinned ? pincount() - 1 : total - 1;
 	if (!move && !strcmp(arg, "last")) {
 		selecttab(previous);
 		return;
 	}
 	if (!strcmp(arg, "+") || (!*arg && !move)) {
-		n = (pos + 1) % total;
+		n = pos == last ? first : pos + 1;
 	} else if (!strcmp(arg, "-")) {
-		n = (pos + total - 1) % total;
+		n = pos == first ? last : pos - 1;
 	} else if (!*arg || !strcmp(arg, "start")) {
 		n = 0;
 	} else if (!strcmp(arg, "end")) {
@@ -1751,9 +1883,8 @@ tabpos(const char *arg, int move)
 	if (n < 0 || n >= total) {
 		message("No such tab");
 	} else if (move) {
-		pages = g_list_remove(pages, cur);
-		pages = g_list_insert(pages, cur, n);
-		gtk_box_reorder_child(GTK_BOX(pagesbox), cur->button, n);
+		enddrag();
+		movetab(cur, n);
 		refresh();
 	} else {
 		target = g_list_nth_data(pages, n);
@@ -2410,11 +2541,10 @@ session(int save)
 			if (t->pinned)
 				g_string_append_printf(buf, "%c\t%s\n",
 				    t == cur ? 'P' : 'p', t->url);
-			else if (t != cur)
-				g_string_append_printf(buf, "%s\n", t->url);
+			else
+				g_string_append_printf(buf, "%s%s\n",
+				    t == cur && p->next ? "a\t" : "", t->url);
 		}
-		if (cur && !cur->pinned && !strpbrk(cur->url, "\r\n"))
-			g_string_append_printf(buf, "%s\n", cur->url);
 		if (!g_file_set_contents_full(file, buf->str, buf->len,
 		    G_FILE_SET_CONTENTS_CONSISTENT, 0600, NULL))
 			message("Cannot save session");
@@ -2426,8 +2556,12 @@ session(int save)
 			    g_str_has_prefix(lines[i], "P\t")) {
 				load(lines[i] + 2, 1);
 				cur->pinned = 1;
+				movetab(cur, pincount() - 1);
 				if (*lines[i] == 'P')
 					active = cur;
+			} else if (g_str_has_prefix(lines[i], "a\t")) {
+				load(lines[i] + 2, 1);
+				active = cur;
 			} else if (*lines[i]) {
 				load(lines[i], 1);
 			}

@@ -3,8 +3,9 @@ surf
 A keyboard-driven X11 browser using the Chromium Embedded Framework C API.
 The top strip holds tabs on the left and extension icons on the right.
 Press xt to hide or restore it. Ctrl-p pins the current tab as an icon.
-Click a tab to select it. Middle-click or use the close mark to close a
-regular tab. Prompts and search stay below the page.
+Click a tab to select it or drag it to change its position. Pinned tabs
+stay together on the left. Middle-click or use the close mark to close
+a regular tab. Prompts and search stay below the page.
 
 Build
 
