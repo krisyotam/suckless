@@ -9,9 +9,9 @@ a regular tab. Prompts and search stay below the page.
 
 Build
 
-Install GTK 3, JSON-GLib, Xlib, SQLite 3, pkg-config and a Linux X11 CEF
-distribution supporting API 15800. Set CEFINC and CEFLIB in config.mk for
-the headers and runtime.
+Install GTK 3, GLib 2.80 or later, JSON-GLib, Xlib, SQLite 3, pkg-config
+and a Linux X11 CEF distribution supporting API 15800. Set CEFINC and
+CEFLIB in config.mk for the headers and runtime.
 CEFLIB must contain libcef.so, the Chromium resources and locales. Keep
 Chromium's sandbox available. No C++ wrapper or WebKit build is needed.
 
@@ -40,6 +40,12 @@ Press o to open a URL or search. Kagi is the default. Use t for a new tab,
 m to name a quickmark, ,q to recall one, B to load one in a new tab,
 or / to find text on the page. go edits the current URL.
 Tab and Shift-Tab cycle matches. Escape returns to browsing.
+
+After installing an update, type :restart to run the new binary.
+Surf restores the tabs in order, including pins and the active tab.
+Pages load again, so save unfinished edits and let downloads finish first.
+Private windows do not save sessions and cannot use :restart.
+Use :reload to refresh only the current page.
 
 Extensions
 

@@ -176,6 +176,12 @@ Toggle JavaScript or images for the current site, or dark mode for the tab.
 Launch the matching temporary Surf profile with an optional address
 or search. Use ,t or ,n to enter the Tor or incognito prompt.
 .TP
+.B :restart
+Save the current session and run the installed Surf binary again.
+Tabs reopen in order with the same pins and active tab. Pages load
+again. Save unfinished edits and let downloads finish before restarting.
+Private windows cannot restart. Use :reload to refresh the current page.
+.TP
 .B :w, :session-load, :q, :wq
 Save tabs, load saved tabs, or save and quit. Both quit commands save.
 .SH PRIVATE WINDOWS

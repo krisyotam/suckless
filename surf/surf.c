@@ -4,6 +4,7 @@
 #include <err.h>
 #include <ftw.h>
 #include <gdk/gdkx.h>
+#include <glib-unix.h>
 #include <gtk/gtk.h>
 #include <gtk/gtkx.h>
 #include <math.h>
@@ -100,6 +101,8 @@ static GtkWidget *names[G_N_ELEMENTS(rows)], *urls[G_N_ELEMENTS(rows)];
 static char *lastfind, *lastclosed;
 static int nchoices, selected, cycling, findforward, insert, hinting;
 static int showstatus, showtabs, quitting, nojs, noimages;
+static int restarting;
+static char *executable;
 static unsigned int timeout, generation;
 static Display *display;
 static Window xid;
@@ -1572,7 +1575,6 @@ topbar(GtkWidget *box)
 	g_signal_connect(pagesbox, "size-allocate", G_CALLBACK(reveal), NULL);
 	addbuttons();
 	gtk_widget_show_all(tabs);
-	showtabs = !kiosk;
 	gtk_widget_set_visible(tabs, showtabs);
 }
 
@@ -2176,6 +2178,7 @@ suggest(const char *text)
 		{ "ext remove", "Forget an extension" },
 		{ "session-save", "Save this session" },
 		{ "session-load", "Open saved tabs" },
+		{ "restart", "Restart Surf and restore tabs" },
 		{ "quit", "Close Surf" }
 	};
 	size_t i;
@@ -2520,17 +2523,17 @@ editkey(GtkWidget *widget, GdkEventKey *event, void *data)
 	return TRUE;
 }
 
-static void
+static int
 session(int save)
 {
 	GString *buf;
 	GList *p;
 	Tab *t, *active = NULL;
 	char *file, *data, **lines;
-	int i;
+	int i, ok = 1;
 
 	if (private)
-		return;
+		return 0;
 	file = g_build_filename(g_get_user_config_dir(), "surf", "session", NULL);
 	if (save) {
 		buf = g_string_new(NULL);
@@ -2545,8 +2548,9 @@ session(int save)
 				g_string_append_printf(buf, "%s%s\n",
 				    t == cur && p->next ? "a\t" : "", t->url);
 		}
-		if (!g_file_set_contents_full(file, buf->str, buf->len,
-		    G_FILE_SET_CONTENTS_CONSISTENT, 0600, NULL))
+		ok = g_file_set_contents_full(file, buf->str, buf->len,
+		    G_FILE_SET_CONTENTS_CONSISTENT, 0600, NULL);
+		if (!ok)
 			message("Cannot save session");
 		g_string_free(buf, TRUE);
 	} else if (g_file_get_contents(file, &data, NULL, NULL)) {
@@ -2574,6 +2578,7 @@ session(int save)
 		g_free(data);
 	}
 	g_free(file);
+	return ok;
 }
 
 static void
@@ -2583,10 +2588,13 @@ closeall(void)
 
 	if (quitting)
 		return;
+	if (!session(1) && restarting) {
+		restarting = 0;
+		return;
+	}
 	quitting = 1;
 	hidepanel();
 	restorejs();
-	session(1);
 	commandfile(1);
 	for (p = auxwindows; p; p = p->next) {
 		cef_browser_host_t *host;
@@ -2983,7 +2991,7 @@ command(const char *text)
 	} else if (private && (g_str_has_prefix(cmd, "quickmark-") ||
 	    g_str_has_prefix(cmd, "bookmark-") || IS("history") ||
 	    IS("go") || IS("ext") || IS("extensions") || IS("w") ||
-	    IS("session-save") || IS("session-load"))) {
+	    IS("session-save") || IS("session-load") || IS("restart"))) {
 		message("Unavailable in private windows");
 	} else if (proxied && (IS("mpv") || IS("zotero") || IS("rss") ||
 	    IS("hint-image") || IS("hint-download") || IS("hint-zotero"))) {
@@ -3118,6 +3126,16 @@ command(const char *text)
 		hidepanel();
 		gtk_widget_set_visible(tabs, showtabs);
 		refresh();
+	} else if (IS("restart")) {
+		if (*arg) {
+			message("Expected :restart without arguments");
+		} else if (!executable || access(executable, X_OK) < 0 ||
+		    !g_file_test(executable, G_FILE_TEST_IS_REGULAR)) {
+			message("Cannot find the Surf executable");
+		} else {
+			restarting = 1;
+			closeall();
+		}
 	} else if (IS("q") || IS("quit") || IS("wq")) {
 		closeall();
 	} else if (IS("w") || IS("session-save") || IS("session-load")) {
@@ -3999,14 +4017,14 @@ isolated(cef_settings_t *settings)
 	if (!g_file_set_contents(path, prefs, -1, NULL))
 		errx(1, "cannot initialize private preferences");
 	g_free(path);
-	forced = showtabs = showstatus = 1;
+	forced = showstatus = 1;
 }
 
 static void
 openwindow(const char *mode, const char *text)
 {
 	GSubprocess *p;
-	char *exe, *url;
+	char *url;
 
 	url = resolve(text);
 	if (!g_str_has_prefix(url, "https://") &&
@@ -4015,14 +4033,12 @@ openwindow(const char *mode, const char *text)
 		g_free(url);
 		return;
 	}
-	exe = g_file_read_link("/proc/self/exe", NULL);
-	p = exe ? g_subprocess_new(G_SUBPROCESS_FLAGS_NONE, NULL, exe,
-	    "-P", mode, "--", url, NULL) : NULL;
+	p = executable ? g_subprocess_new(G_SUBPROCESS_FLAGS_NONE, NULL,
+	    executable, "-P", mode, "--", url, NULL) : NULL;
 	if (p)
 		g_object_unref(p);
 	else
 		message("Cannot start private Surf");
-	g_free(exe);
 	g_free(url);
 }
 
@@ -4086,10 +4102,10 @@ main(int argc, char **argv)
 	cef_main_args_t args = { argc, argv };
 	cef_settings_t settings = { 0 };
 	Window embed = 0;
-	const char *hash;
-	char *dir, *end;
+	const char *hash, *state;
+	char *dir, *end, flags[5];
 	double zoom;
-	int c, code, printid = 0, full = 0;
+	int c, code, printid = 0, full = 0, firsturi;
 
 	hash = cef_api_hash(CEF_API_VERSION, 0);
 	if (!hash || strcmp(hash, CEF_API_HASH_PLATFORM))
@@ -4106,6 +4122,8 @@ main(int argc, char **argv)
 	code = cef_execute_process(&args, &app, NULL);
 	if (code >= 0)
 		_exit(code);
+	/* Save the path before an update replaces the running inode. */
+	executable = g_file_read_link("/proc/self/exe", NULL);
 	/* Chromium may rewrite the process title and the argument buffer. */
 	argv = g_strdupv(argv);
 	while ((c = getopt(argc, argv, "C:dDe:fFiIkKmMnNP:r:sSu:vwz:")) != -1) {
@@ -4148,6 +4166,16 @@ main(int argc, char **argv)
 			    "[-C css] [-r script] [-u agent] [-z zoom] [uri]");
 		}
 	}
+	firsturi = optind;
+	showtabs = !kiosk;
+	state = getenv("SURF_RESTART");
+	if (!private && state && strlen(state) == 4) {
+		showtabs = state[0] == '1';
+		showstatus = state[1] == '1';
+		forced = state[2] == '1';
+		full = state[3] == '1';
+	}
+	unsetenv("SURF_RESTART");
 	dir = g_build_filename(g_get_user_config_dir(), "surf", NULL);
 	if (!private && g_mkdir_with_parents(dir, 0700) < 0)
 		err(1, "%s", dir);
@@ -4237,15 +4265,31 @@ main(int argc, char **argv)
 	keyboard.on_pre_key_event = keyevent;
 	downloads.on_before_download = download;
 	observer.on_dev_tools_method_result = hintresult;
-	if (optind == argc)
+	if (firsturi == argc)
 		session(0);
 	if (!cur)
-		load(argv[optind], 1);
+		load(argv[firsturi], 1);
 	cef_run_message_loop();
 	stopbuttons();
 	chromerestore(1);
 	restorejs();
 	cef_shutdown();
+	if (restarting) {
+		full = gdk_window_get_state(gtk_widget_get_window(win)) &
+		    GDK_WINDOW_STATE_FULLSCREEN;
+		g_snprintf(flags, sizeof(flags), "%d%d%d%d", !!showtabs,
+		    !!showstatus, !!forced, !!full);
+		if (setenv("SURF_RESTART", flags, 1) < 0)
+			warn("cannot preserve window settings");
+		/* Chromium leaves resource files and event pipes open. */
+		if (g_fdwalk_set_cloexec(3) < 0)
+			err(1, "cannot prepare Surf restart");
+		/* Leave out the start URL so Surf restores the session. */
+		argv[firsturi] = NULL;
+		execv(executable, argv);
+		err(1, "cannot restart %s", executable);
+	}
+	g_free(executable);
 	g_free(addonpaths);
 	g_strfreev(argv);
 	if (blocked)
