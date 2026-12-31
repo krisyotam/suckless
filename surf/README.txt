@@ -57,6 +57,10 @@ after tab changes in case the desktop shuts down before Surf can quit.
 
 After installing an update, type :restart to run the new binary.
 Surf restores each window's tabs in order, including pins and selection.
+Pinned tabs and the selected tab load immediately. Other restored tabs
+keep their titles and load on first use. Pin a page if it should receive
+notifications as soon as Surf starts. Tabs opened in the background
+during browsing still load immediately.
 Pages load again, so save unfinished edits and let downloads finish first.
 Private windows do not save sessions and cannot use :restart.
 Use :reload to refresh only the current page.

@@ -48,6 +48,7 @@ typedef struct {
 	cef_browser_t *browser;
 	cef_browser_host_t *host;
 	cef_window_t *window;
+	int id;
 	GtkWidget *view;
 	GtkWidget *button;
 	GdkPixbuf *icon;
@@ -95,6 +96,7 @@ struct Surf {
 	Tab *dragtab;
 	GHashTable *installed;
 	GArray *choices;
+	GArray *history;
 	char *lastfind;
 	char *lastclosed;
 	char *theme;
@@ -140,7 +142,9 @@ static int release(cef_base_ref_counted_t *base);
 static int one(cef_base_ref_counted_t *base);
 static int alive(cef_base_ref_counted_t *base);
 static void prompt(Surf *ui, const char *text);
+static void starttab(Tab *t);
 static void newtab(Surf *ui, const char *url, int background);
+static void removetab(Tab *t);
 static void selecttab(Surf *ui, Tab *tab);
 static void closetab(Tab *t);
 static void focus(Surf *ui);
@@ -343,7 +347,8 @@ setstyle(Surf *ui, const char *name, const char *js)
 		    "document.adoptedStyleSheets.filter(s=>!s.surfTheme)";
 	for (p = ui->pages; p; p = p->next) {
 		t = p->data;
-		if (t->closing || (!g_str_has_prefix(t->url, "https://") &&
+		if (!t->browser || t->closing ||
+		    (!g_str_has_prefix(t->url, "https://") &&
 		    !g_str_has_prefix(t->url, "http://")))
 			continue;
 		if ((frame = t->browser->get_main_frame(t->browser))) {
@@ -503,7 +508,7 @@ scheme(void)
 
 		for (p = ui->pages; p; p = p->next) {
 			t = p->data;
-			if (t->closing)
+			if (!t->browser || t->closing)
 				continue;
 			media(t);
 			if (!strcmp(t->url, "about:blank") &&
@@ -625,7 +630,7 @@ tabbyid(int id)
 
 		for (p = owner->pages; p; p = p->next) {
 			t = p->data;
-			if (t->browser->get_identifier(t->browser) == id)
+			if (t->browser && t->id == id)
 				return t;
 		}
 	}
@@ -1807,8 +1812,10 @@ address(cef_display_handler_t *self, cef_browser_t *browser,
 		ui->generation++;
 		ui->insert = ui->hinting = ui->count = 0;
 		ui->chord[0] = 0;
+		refresh(ui);
+	} else {
+		gtk_widget_queue_draw(t->button);
 	}
-	refresh(ui);
 }
 
 static void
@@ -1825,7 +1832,10 @@ titlechanged(cef_display_handler_t *self, cef_browser_t *browser,
 	ui = t->owner;
 	g_free(t->title);
 	t->title = utf8(title);
-	refresh(ui);
+	if (t == ui->cur)
+		refresh(ui);
+	else
+		gtk_widget_queue_draw(t->button);
 }
 
 static void
@@ -1853,6 +1863,8 @@ selecttab(Surf *ui, Tab *t)
 {
 	if (!t || t->closing || ui->closing)
 		return;
+	if (!t->browser)
+		starttab(t);
 	enddrag(ui);
 	endkeys(ui);
 	hidepanel();
@@ -1886,18 +1898,29 @@ selecttab(Surf *ui, Tab *t)
 	focus(ui);
 }
 
+/* A restored tab can have a button before it needs a renderer. */
+static Tab *
+maketab(Surf *ui, const char *url, const char *title)
+{
+	Tab *t;
+
+	t = g_new0(Tab, 1);
+	t->owner = ui;
+	t->url = g_strdup(url);
+	t->title = g_strdup(title ? title : "");
+	ui->pages = g_list_append(ui->pages, t);
+	addtab(ui, t);
+	return t;
+}
+
 static void
-newtab(Surf *ui, const char *url, int background)
+starttab(Tab *t)
 {
 	cef_browser_settings_t settings = { 0 };
 	cef_window_info_t info = { 0 };
 	cef_string_t addr;
-	Tab *t;
+	Surf *ui = t->owner;
 
-	if (quitting || ui->closing)
-		return;
-	t = g_new0(Tab, 1);
-	t->owner = ui;
 	t->view = gtk_drawing_area_new();
 	gtk_widget_set_visual(t->view, gtk_widget_get_visual(ui->win));
 	gtk_widget_set_can_focus(t->view, TRUE);
@@ -1919,13 +1942,14 @@ newtab(Surf *ui, const char *url, int background)
 			settings.remote_fonts = STATE_DISABLED;
 	}
 	settings.image_loading = noimages ? STATE_DISABLED : STATE_DEFAULT;
-	addr = utf16(url);
+	addr = utf16(t->url);
 	XSync(display, False);
 	t->browser = cef_browser_host_create_browser_sync(&info, &client,
 	    &addr, &settings, NULL, NULL);
 	cef_string_clear(&addr);
 	if (!t->browser)
 		errx(1, "cannot create CEF browser");
+	t->id = t->browser->get_identifier(t->browser);
 	t->host = t->browser->get_host(t->browser);
 	if (!private) {
 		cef_browser_view_t *bv;
@@ -1945,12 +1969,19 @@ newtab(Surf *ui, const char *url, int background)
 	if (initialzoom)
 		t->host->set_zoom_level(t->host, initialzoom);
 	XSync(cef_get_xdisplay(), False);
-	t->url = g_strdup(url);
-	t->title = g_strdup("");
-	ui->pages = g_list_append(ui->pages, t);
-	addtab(ui, t);
 	g_signal_connect(t->view, "size-allocate", G_CALLBACK(resize), t);
+}
+
+static void
+newtab(Surf *ui, const char *url, int background)
+{
+	Tab *t;
+
+	if (quitting || ui->closing)
+		return;
+	t = maketab(ui, url, NULL);
 	if (background && ui->cur) {
+		starttab(t);
 		checkpoint();
 		if (t->window)
 			t->window->hide(t->window);
@@ -1964,18 +1995,19 @@ newtab(Surf *ui, const char *url, int background)
 static void
 closetab(Tab *t)
 {
-	if (!t->closing) {
-		t->closing = 1;
+	if (t->closing)
+		return;
+	t->closing = 1;
+	if (t->host)
 		t->host->close_browser(t->host, 1);
-	}
+	else
+		removetab(t);
 }
 
 static void
 closed(cef_life_span_handler_t *self, cef_browser_t *browser)
 {
-	Surf *ui;
-	GList *p;
-	Tab *t, *next;
+	Tab *t;
 
 	if (panelbrowser && browser->get_identifier(browser) ==
 	    panelbrowser->get_identifier(panelbrowser)) {
@@ -1985,9 +2017,17 @@ closed(cef_life_span_handler_t *self, cef_browser_t *browser)
 	}
 	t = lookup(browser);
 	DROP(browser);
-	if (!t)
-		return;
-	ui = t->owner;
+	if (t)
+		removetab(t);
+}
+
+static void
+removetab(Tab *t)
+{
+	Surf *ui = t->owner;
+	GList *p;
+	Tab *next;
+
 	if (t == ui->dragtab)
 		enddrag(ui);
 	p = g_list_find(ui->pages, t);
@@ -2006,13 +2046,16 @@ closed(cef_life_span_handler_t *self, cef_browser_t *browser)
 	}
 	g_clear_object(&t->icon);
 	gtk_widget_destroy(t->button);
-	gtk_widget_destroy(t->view);
+	if (t->view)
+		gtk_widget_destroy(t->view);
 	if (t->registration)
 		DROP(t->registration);
 	if (t->window)
 		DROP(&t->window->base.base);
-	DROP(t->host);
-	DROP(t->browser);
+	if (t->host)
+		DROP(t->host);
+	if (t->browser)
+		DROP(t->browser);
 	g_free(ui->lastclosed);
 	ui->lastclosed = t->url;
 	g_free(t->title);
@@ -2158,7 +2201,8 @@ find(Surf *ui, const char *text, int forward, int next)
 }
 
 enum { LINE = 21 };
-enum { ENGINES, MARKS, BOOKS, HISTORY, FILES, TABS, COMMANDS, SPECIAL };
+enum { ENGINES, MARKS, BOOKS, HISTORY, FILES, TABS, COMMANDS, SPECIAL,
+    IMPORTED };
 
 typedef struct {
 	char *name;
@@ -2173,6 +2217,8 @@ freechoice(void *data)
 {
 	Choice *item = data;
 
+	if (item->kind == IMPORTED)
+		return;
 	g_free(item->name);
 	g_free(item->value);
 	g_free(item->detail);
@@ -2208,19 +2254,28 @@ matches(Surf *ui, const char *text)
 	return !ui->words[i];
 }
 
+static void
+rowhead(Surf *ui)
+{
+	Choice item = { 0 };
+
+	if (!ui->heading)
+		return;
+	item.kind = ui->kind;
+	item.name = g_strdup(ui->heading);
+	g_array_append_val(ui->choices, item);
+	ui->heading = NULL;
+	ui->preferred = ui->choices->len;
+}
+
 /* The first column is always the text inserted on completion. */
 static void
 row(Surf *ui, const char *name, const char *value, const char *detail)
 {
 	Choice item = { 0 };
 
+	rowhead(ui);
 	item.kind = ui->kind;
-	if (ui->heading) {
-		item.name = g_strdup(ui->heading);
-		g_array_append_val(ui->choices, item);
-		ui->heading = NULL;
-		ui->preferred = ui->choices->len;
-	}
 	item.name = g_strdup(name);
 	item.value = g_strdup(value);
 	item.detail = g_strdup(detail);
@@ -2588,19 +2643,15 @@ history(const Tab *t)
 	g_date_time_unref(now);
 }
 
-static void
-visit(Surf *ui, GHashTable *seen, const char *url, const char *title,
-    const char *stamp, const char *folded)
+static int
+visitmatch(Surf *ui, const char *folded)
 {
 	int i;
 
 	for (i = 0; ui->words[i]; i++)
 		if (!strstr(folded, ui->words[i]))
-			return;
-	if (g_hash_table_contains(seen, url))
-		return;
-	row(ui, url, title, stamp);
-	g_hash_table_add(seen, choice(ui, ui->choices->len - 1)->name);
+			return 0;
+	return 1;
 }
 
 static void
@@ -2640,16 +2691,32 @@ recent(Surf *ui)
 		if (title)
 			*title++ = '\0';
 		lines[i][16] = '\0';
-		visit(ui, seen, url, title ? title : "", lines[i], folded);
+		if (visitmatch(ui, folded) &&
+		    !g_hash_table_contains(seen, url)) {
+			row(ui, url, title ? title : "", lines[i]);
+			g_hash_table_add(seen,
+			    choice(ui, ui->choices->len - 1)->name);
+		}
 		g_free(folded);
 	}
 	g_strfreev(lines);
 	g_free(buf);
 imported:
+	/* CompletionHistory is keyed by URL. Borrow its strings until the
+	 * menu changes, even if a newer snapshot arrives in another window. */
+	if (visits)
+		ui->history = g_array_ref(visits);
 	for (i = 0; visits && i < (int)visits->len; i++) {
+		Choice hit;
+
 		item = &g_array_index(visits, Choice, i);
-		visit(ui, seen, item->name, item->value, item->detail,
-		    item->folded);
+		if (!visitmatch(ui, item->folded) || (g_hash_table_size(seen) &&
+		    g_hash_table_contains(seen, item->name)))
+			continue;
+		rowhead(ui);
+		hit = *item;
+		hit.kind = IMPORTED;
+		g_array_append_val(ui->choices, hit);
 	}
 	g_hash_table_unref(seen);
 }
@@ -2941,6 +3008,7 @@ changed(GtkEntry *e, void *data)
 	if (ui->cycling || ui->closing)
 		return;
 	g_array_set_size(ui->choices, 0);
+	g_clear_pointer(&ui->history, g_array_unref);
 	g_free(ui->filter);
 	g_free(ui->prefix);
 	g_strfreev(ui->words);
@@ -3460,6 +3528,7 @@ editkey(GtkWidget *widget, GdkEventKey *event, void *data)
 	gtk_widget_hide(ui->entry);
 	gtk_widget_hide(ui->menu);
 	g_array_set_size(ui->choices, 0);
+	g_clear_pointer(&ui->history, g_array_unref);
 	ui->selected = -1;
 	focus(ui);
 	refresh(ui);
@@ -3493,11 +3562,16 @@ savetabs(Surf *ui, GString *buf)
 			url = t->marks == 2 ? "surf:bookmarks" :
 			    "surf:quickmarks";
 		if (t->pinned)
-			g_string_append_printf(buf, "%c\t%s\n",
-			    t == ui->cur ? 'P' : 'p', url);
-		else
-			g_string_append_printf(buf, "%s%s\n",
-			    t == ui->cur && p->next ? "a\t" : "", url);
+			g_string_append(buf, t == ui->cur ? "P\t" : "p\t");
+		else if (t == ui->cur && p->next)
+			g_string_append(buf, "a\t");
+		g_string_append(buf, url);
+		if (!t->pinned && t != ui->cur && *t->title &&
+		    !strpbrk(t->title, "\t\r\n") && strcmp(url, t->title)) {
+			g_string_append_c(buf, '\t');
+			g_string_append(buf, t->title);
+		}
+		g_string_append_c(buf, '\n');
 	}
 }
 
@@ -3516,24 +3590,50 @@ windowflags(Surf *ui, const char *flags)
 		gtk_window_unfullscreen(GTK_WINDOW(ui->win));
 }
 
-/* A window header separates groups of tabs. W marks the focused window
- * on restart. Sessions without headers still load into one window. */
+/* Pinned pages can handle notifications immediately. Other restored
+ * pages start on selection. Explicit background opens still load now. */
+static void
+restorewindow(Surf *ui, Tab *selected, Tab *last)
+{
+	GList *p;
+	Tab *t;
+
+	if (!last)
+		return;
+	if (!ui->cur && ui->pages->next) {
+		p = g_list_find(ui->pages, last);
+		ui->previous = selected && selected != last ? last :
+		    p->prev ? p->prev->data : p->next->data;
+		ui->trail = g_list_append(ui->trail, ui->previous);
+		ui->position = ui->trail;
+	}
+	selecttab(ui, selected ? selected : last);
+	for (p = ui->pages; p; p = p->next) {
+		t = p->data;
+		if (t->browser || !t->pinned)
+			continue;
+		starttab(t);
+		if (t->window)
+			t->window->hide(t->window);
+	}
+	focus(ui);
+}
+
+/* A window header separates groups of tabs. W marks the focused window.
+ * Old sessions without headers or titles still load. */
 static void
 restoretabs(Surf *ui, char **lines)
 {
 	Surf *front = NULL;
-	Tab *selected = NULL;
+	Tab *selected = NULL, *t = NULL;
+	char *line, *title, *url;
 	int i, flag;
-	char *line;
 
 	for (i = 0; (line = lines[i]); i++) {
 		if (g_str_has_prefix(line, "w\t") ||
 		    g_str_has_prefix(line, "W\t")) {
-			if (selected)
-				selecttab(ui, selected);
-			else if (ui->cur)
-				refresh(ui);
-			selected = NULL;
+			restorewindow(ui, selected, t);
+			selected = t = NULL;
 			if (i && ui->pages && lines[i + 1] && *lines[i + 1])
 				ui = window(0);
 			if (*line == 'W')
@@ -3546,24 +3646,26 @@ restoretabs(Surf *ui, char **lines)
 		flag = line[1] == '\t' && strchr("pPa", *line) ? *line : 0;
 		if (flag)
 			line += 2;
+		title = strchr(line, '\t');
+		if (title)
+			*title++ = '\0';
 		if (!strcmp(line, "surf:bookmarks") ||
 		    !strcmp(line, "surf:quickmarks")) {
-			newtab(ui, "about:blank", 0);
-			ui->cur->marks = !strcmp(line, "surf:bookmarks") ? 2 : 1;
+			t = maketab(ui, "about:blank", "Bookmarks");
+			t->marks = !strcmp(line, "surf:bookmarks") ? 2 : 1;
 		} else {
-			load(ui, line, 1);
+			url = resolve(line);
+			t = maketab(ui, url, title);
+			g_free(url);
 		}
 		if (flag == 'p' || flag == 'P') {
-			ui->cur->pinned = 1;
-			movetab(ui, ui->cur, pincount(ui) - 1);
+			t->pinned = 1;
+			movetab(ui, t, pincount(ui) - 1);
 		}
 		if (flag == 'P' || flag == 'a')
-			selected = ui->cur;
+			selected = t;
 	}
-	if (selected)
-		selecttab(ui, selected);
-	else
-		refresh(ui);
+	restorewindow(ui, selected, t);
 	if (front) {
 		active = front;
 		gtk_window_present(GTK_WINDOW(front->win));
@@ -3669,6 +3771,7 @@ finish(Surf *ui)
 	gdk_window_remove_filter(gtk_widget_get_window(ui->win), property, ui);
 	gtk_widget_destroy(ui->win);
 	g_array_unref(ui->choices);
+	g_clear_pointer(&ui->history, g_array_unref);
 	g_list_free(ui->trail);
 	g_strfreev(ui->words);
 	g_free(ui->prefix);
@@ -3687,14 +3790,16 @@ finish(Surf *ui)
 static void
 closewindow(Surf *ui)
 {
-	GList *p;
+	GList *p, *next;
 
 	ui->closing = 1;
 	if (panelowner == ui)
 		hidepanel();
 	gtk_widget_hide(ui->win);
-	for (p = ui->pages; p; p = p->next)
+	for (p = ui->pages; p; p = next) {
+		next = p->next;
 		closetab(p->data);
+	}
 }
 
 static void
@@ -3837,7 +3942,7 @@ darkmode(Surf *ui)
 	checkpoint();
 	for (p = ui->pages; p; p = p->next) {
 		t = p->data;
-		if (!t->closing)
+		if (t->browser && !t->closing)
 			emulate(t, "Emulation.setAutoDarkModeOverride",
 			    ui->forced ? "{\"enabled\":true}" : "{}");
 	}
