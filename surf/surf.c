@@ -448,7 +448,8 @@ scheme(void)
 	    "@define-color edge %s; @define-color stripe %s;"
 	    "@define-color selected %s; @define-color muted %s;"
 	    "@define-color link %s;"
-	    "label, entry {font: 13px monospace; padding: 1px 5px;"
+	    ".surf label, .surf entry, #keyhint {"
+	    "font: 13px monospace; padding: 1px 5px;"
 	    "color: @text; background: @paper; border-radius: 0;"
 	    "border: none; box-shadow: none; min-height: 18px;}"
 	    "#keyhint {color: @ink; background: @panel; padding: 6px;"
@@ -468,8 +469,10 @@ scheme(void)
 	    "border:0; padding:0; min-width:12px;}"
 	    "#completion slider {background:@muted; border:0; margin:2px;"
 	    "border-radius:0; min-width:8px; min-height:30px;}"
-	    "entry, #context {border-top: 1px solid @edge; caret-color: @text;}"
-	    "entry selection, menuitem:hover {color: @text; background: @selected;}"
+	    ".surf entry, #context {border-top: 1px solid @edge;"
+	    "caret-color: @text;}"
+	    ".surf entry selection, menuitem:hover {color: @text;"
+	    "background: @selected;}"
 	    "menu, menuitem, tooltip {color: @text; background: @paper;}",
 	    dark ? "#161616" : "#ffffff", dark ? "#e6e6e3" : "#191918",
 	    dark ? "#262628" : "#f7f7f6", dark ? "#f1f1f1" : "#191918",
@@ -483,8 +486,8 @@ scheme(void)
 
 		normal = style;
 		style = g_strdup_printf("%s"
-		    "#tabs, #message, #status, entry {background:#141414;"
-		    "color:#d0d0d0; border-color:%s;}"
+		    "#tabs, #message, #status, .surf entry {"
+		    "background:#141414; color:#d0d0d0; border-color:%s;}"
 		    "#tabs {color:#9a9a9a; border-bottom:1px solid %s;}"
 		    "#status {color:#7fb07f;}"
 		    "#completion {background:#101010; border-color:%s;}"
@@ -567,6 +570,9 @@ watchtheme(Surf *ui)
 {
 	GdkWindow *root;
 
+	/* Chromium reads GTK label styles for the CSS system-ui font. */
+	gtk_style_context_add_class(gtk_widget_get_style_context(ui->win),
+	    "surf");
 	gtk_widget_set_name(ui->menu, "completion");
 	gtk_widget_set_name(ui->tabs, "tabs");
 	gtk_widget_set_name(ui->status, "status");
