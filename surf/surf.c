@@ -1913,6 +1913,10 @@ starttab(Tab *t)
 	info.bounds.height = gtk_widget_get_allocated_height(ui->stack);
 	settings.size = sizeof(settings);
 	settings.javascript = nojs ? STATE_DISABLED : STATE_DEFAULT;
+	if (!proxied) {
+		settings.standard_font_family = utf16("Adwaita Sans");
+		settings.sans_serif_font_family = utf16("Adwaita Sans");
+	}
 	if (private) {
 		settings.webgl = STATE_DISABLED;
 		settings.javascript_access_clipboard = STATE_DISABLED;
@@ -1925,6 +1929,8 @@ starttab(Tab *t)
 	t->browser = cef_browser_host_create_browser_sync(&info, &client,
 	    &addr, &settings, NULL, NULL);
 	cef_string_clear(&addr);
+	cef_string_clear(&settings.standard_font_family);
+	cef_string_clear(&settings.sans_serif_font_family);
 	if (!t->browser)
 		errx(1, "cannot create CEF browser");
 	t->id = t->browser->get_identifier(t->browser);
