@@ -1355,7 +1355,7 @@ tabtext(GtkWidget *widget, cairo_t *cr, const char *text, const char *hex,
 	if (right <= left)
 		return;
 	layout = gtk_widget_create_pango_layout(widget, text);
-	font = pango_font_description_from_string("Libertinus Sans 13px");
+	font = pango_font_description_from_string("Adwaita Sans 11");
 	pango_layout_set_font_description(layout, font);
 	pango_font_description_free(font);
 	pango_layout_set_single_paragraph_mode(layout, TRUE);
