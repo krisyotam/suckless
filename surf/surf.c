@@ -53,7 +53,6 @@ typedef struct {
 	GtkWidget *button;
 	GdkPixbuf *icon;
 	int hover;
-	int hoverclose;
 	int tone;
 	char *url;
 	char *title;
@@ -1457,24 +1456,7 @@ drawtab(GtkWidget *widget, cairo_t *cr, void *data)
 	name = *t->title ? t->title : t->url;
 	if (!strcmp(name, "about:blank"))
 		name = "New tab";
-	tabtext(widget, cr, name, ink, bg, 32, w - (hot ? 28 : 10), h);
-	if (hot) {
-		x = w - 16;
-		y = h / 2;
-		if (t->hoverclose) {
-			paint(cr, dark ? "#525256" : "#dcdcdd");
-			cairo_arc(cr, x, y, 8, 0, 2 * G_PI);
-			cairo_fill(cr);
-		}
-		paint(cr, dark ? "#e7e7e8" : "#464649");
-		cairo_set_line_cap(cr, CAIRO_LINE_CAP_ROUND);
-		cairo_set_line_width(cr, 1.45);
-		cairo_move_to(cr, x - 3, y - 3);
-		cairo_line_to(cr, x + 3, y + 3);
-		cairo_move_to(cr, x - 3, y + 3);
-		cairo_line_to(cr, x + 3, y - 3);
-		cairo_stroke(cr);
-	}
+	tabtext(widget, cr, name, ink, bg, 32, w - 10, h);
 	return FALSE;
 }
 
@@ -1582,22 +1564,19 @@ tabat(Surf *ui, int x, int y, int *left)
 	GtkAllocation rect;
 	GList *p;
 	Tab *t, *hit = NULL;
-	int over, close;
+	int over;
 
 	for (p = ui->pages; p; p = p->next) {
 		t = p->data;
 		gtk_widget_get_allocation(t->button, &rect);
 		over = y >= 0 && y < rect.height && x >= rect.x &&
 		    x < rect.x + rect.width;
-		close = over && !t->pinned && abs(x - rect.x - rect.width +
-		    16) <= 8 && abs(y - ROW / 2) <= 8;
 		if (over) {
 			hit = t;
 			*left = rect.x;
 		}
-		if (t->hover != over || t->hoverclose != close) {
+		if (t->hover != over) {
 			t->hover = over;
-			t->hoverclose = close;
 			gtk_widget_queue_draw(ui->pagesbox);
 		}
 	}
@@ -1645,8 +1624,7 @@ tabevent(GtkWidget *widget, GdkEvent *ev, void *data)
 		return FALSE;
 	active = ui;
 	hidepanel();
-	if (!t->pinned && (ev->button.button == 2 ||
-	    (ev->button.button == 1 && t->hoverclose))) {
+	if (!t->pinned && ev->button.button == 2) {
 		if (ui->pages->next)
 			closetab(t);
 		else
@@ -5718,8 +5696,10 @@ relaunch(cef_browser_process_handler_t *self, cef_command_line_t *cmd,
 	if (n)
 		cef_string_list_value(args, n - 1, &arg);
 	url = utf8(&arg);
-	if (ui && !ui->closing) {
-		load(ui, url, 1);
+	if (!quitting && ui && !ui->closing) {
+		if (!n)
+			ui = window(0);
+		load(ui, url, NEWTAB);
 		gtk_window_present(GTK_WINDOW(ui->win));
 	}
 	g_free(url);

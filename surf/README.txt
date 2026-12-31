@@ -4,8 +4,8 @@ A keyboard-driven X11 browser using the Chromium Embedded Framework C API.
 The top strip holds tabs on the left and extension icons on the right.
 Press xt to hide or restore it. Ctrl-p pins the current tab as an icon.
 Click a tab to select it or drag it to change its position. Pinned tabs
-stay together on the left. Middle-click or use the close mark to close
-a regular tab. Prompts and search stay below the page.
+stay together on the left. Press d to close the current tab or middle-click
+a regular tab to close it. Prompts and search stay below the page.
 
 Build
 
@@ -98,7 +98,8 @@ Data
 
 Surf reads qutebrowser quickmarks and bookmarks without writing to them.
 Surf writes its own files under $XDG_CONFIG_HOME/surf and Chromium uses
-$XDG_DATA_HOME/surf/cef. A second launch opens a tab in the running profile.
+$XDG_DATA_HOME/surf/cef. If Surf is already running, surf opens a new window
+and surf URI opens a tab in the active window.
 The open menu reads qutebrowser's completion database read-only.
 In the prompt, Ctrl-p and Ctrl-n recall commands. Ctrl-w removes a word.
 Type :theme to switch between the light and dark states of Folio in all

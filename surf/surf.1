@@ -15,7 +15,8 @@ surf \- keyboard-driven Chromium browser for X11
 Surf shows a single row of tabs and extension icons. A URI may be
 a URL, file path or quoted search. Surf restores the last normal session
 and opens any supplied URI in an additional tab. With no session or URI
-it opens a blank page. Further launches open a tab in the running profile.
+it opens a blank page. If Surf is already running, launching without a URI
+opens a new window. A supplied URI opens a tab in the active window.
 On restore, Surf loads the selected tab and any pins in each window.
 Other tabs load when first selected. Pin pages that need to run
 immediately after a restart.
@@ -107,8 +108,8 @@ Copy the URL, open clipboard text, zoom in, zoom out, or reset zoom.
 .B xb, xt, xx
 Toggle the bottom status line, the top strip, or both.
 Click a tab to select it or drag it to change its position. Pinned tabs
-move only among other pins on the left. Middle-click or use the close
-mark to close a regular tab. Ctrl-p toggles an icon-only pin.
+move only among other pins on the left. Press d to close the current tab
+or middle-click a regular tab to close it. Ctrl-p toggles an icon-only pin.
 Saved sessions preserve tab order and pins.
 Search and commands always open at the bottom.
 .TP
